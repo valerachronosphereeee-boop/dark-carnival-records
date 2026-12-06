@@ -107,6 +107,9 @@
     if (parts[0] === 'match' && parts[1]) { setNav(''); await viewMatch(main, Number(parts[1])); }
     else if (parts[0] === 'heroes') { setNav('heroes'); viewHeroes(main, q); }
     else if (parts[0] === 'hero' && parts[1]) { setNav('heroes'); viewHero(main, Number(parts[1])); }
+    else if (parts[0] === 'me') { setNav('me'); const me = meGet(); if (me) await viewPlayer(main, me); else viewMeForm(main); }
+    else if (parts[0] === 'p' && Number(parts[1])) { setNav(meGet() === Number(parts[1]) ? 'me' : ''); await viewPlayer(main, Number(parts[1])); }
+    else if (parts[0] === 'rank') { setNav('me'); viewRankInfo(main); }
     else { setNav('records'); viewRecords(main, parts[0] === 'r' ? parts[1] : null, q); }
     renderFooter();
   }
@@ -250,6 +253,13 @@
   }
   const short = (h) => (H[h] ? H[h].s : '');
 
+  /** Оценка игрока в забеге по правилам ранга (крипы, золото, опыт, хил, смерти, скорость). */
+  function playerScore(m, p, raw, won) {
+    const rp = raw && raw.players ? raw.players.find((x) => x.player_slot === p.s) : null;
+    const hl = p.hl != null ? p.hl : rp && rp.hero_healing != null ? rp.hero_healing : p.x ? p.x[4] : null;
+    const xpm = p.xp || (rp && rp.xp_per_min) || null;
+    return DC.scoreRun({ h: p.h, d: m.d, completed: won, party: m.p.length, lh: p.lh, gpm: p.gpm, xpm, hl, de: p.de, df: m.df }, HS);
+  }
   async function viewMatch(main, id) {
     main.innerHTML = `<div class="wrap page"><a class="back" href="#/">‹ К рекордам</a><p class="muted">Загружаю забег ${id}…</p></div>`;
     let m = DATA.matches.find((x) => x.id === id);
@@ -305,10 +315,11 @@
       ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
       ${!inBase && won && SERVER ? `<p><button class="find-add" id="addbtn">Добавить забег в базу рекордов</button> <span id="addres" class="muted"></span></p>` : ''}
       <h2 class="sec-title">Итоги забега</h2>
-      <div class="scroll"><table class="tbl"><thead><tr><th>Игрок</th><th>Уровень</th><th>Смерти</th><th>Крипы</th><th>GPM</th><th>Ценность</th><th>Урон</th><th>По боссам</th><th>Затанчено</th><th>Хил</th></tr></thead><tbody>
-      ${m.p.map((p) => `<tr><td><a class="solo" href="#/hero/${p.h}" style="text-decoration:none;color:inherit">${heroImg(p.h)}<div><b>${esc(pname(p))}</b><span>${esc(heroName(p.h))}</span></div></a></td>
+      <div class="scroll"><table class="tbl"><thead><tr><th>Игрок</th><th>Оценка</th><th>Уровень</th><th>Смерти</th><th>Крипы</th><th>GPM</th><th>Ценность</th><th>Урон</th><th>По боссам</th><th>Затанчено</th><th>Хил</th></tr></thead><tbody>
+      ${m.p.map((p) => `<tr><td><span class="solo"><a href="#/hero/${p.h}">${heroImg(p.h)}</a><div><b>${p.a ? `<a href="#/p/${p.a}" style="color:inherit">${esc(pname(p))}</a>` : esc(pname(p))}</b><span>${esc(heroName(p.h))}</span></div></span></td>
+        <td>${(() => { const sc = playerScore(m, p, raw, won); return sc ? `${gradeChip(sc)} <small class="muted">${sc.score}</small>` : '<span class="muted">—</span>'; })()}</td>
         <td>${p.lv}</td><td>${p.de}</td><td>${num(p.lh)}</td><td>${num(p.gpm)}</td><td>${num(p.nw)}</td>${cell(p, 0)}${cell(p, 1)}${cell(p, 3)}${cell(p, 4)}</tr>`).join('')}
-      <tr class="total"><td>Команда</td><td></td><td>${deaths(m)}</td><td>${num(m.p.reduce((a, p) => a + p.lh, 0))}</td><td>${num(m.p.reduce((a, p) => a + p.gpm, 0))}</td><td>${num(m.p.reduce((a, p) => a + p.nw, 0))}</td><td>${t(0)}</td><td>${t(1)}</td><td>${t(3)}</td><td>${t(4)}</td></tr>
+      <tr class="total"><td>Команда</td><td></td><td></td><td>${deaths(m)}</td><td>${num(m.p.reduce((a, p) => a + p.lh, 0))}</td><td>${num(m.p.reduce((a, p) => a + p.gpm, 0))}</td><td>${num(m.p.reduce((a, p) => a + p.nw, 0))}</td><td>${t(0)}</td><td>${t(1)}</td><td>${t(3)}</td><td>${t(4)}</td></tr>
       </tbody></table></div>
       ${hasX ? '' : '<p class="note">Урон, урон по боссам, «Затанчено» и хил появятся, когда OpenDota разберёт запись этого матча. Запрос уже отправлен — загляните позже.</p>'}
       <h2 class="sec-title">Билды</h2><div class="builds">`;
@@ -336,6 +347,254 @@
       $('#addres').textContent = r.reason; ab.remove();
       if (r.ok) await refreshData();
     };
+  }
+
+  // ================= ЛИЧНЫЙ КАБИНЕТ И РАНГ =================
+  const ME_KEY = 'dc_me';
+  const meGet = () => { try { return Number(localStorage.getItem(ME_KEY)) || 0; } catch { return 0; } };
+  const meSet = (id) => { try { id ? localStorage.setItem(ME_KEY, String(id)) : localStorage.removeItem(ME_KEY); } catch { /* хранилище недоступно */ } };
+  const PCACHE = new Map();
+  const PROJ = ['hero_id', 'duration', 'radiant_win', 'player_slot', 'start_time', 'deaths', 'kills', 'assists', 'gold_per_min', 'xp_per_min', 'last_hits', 'hero_healing', 'level', 'item_0', 'item_1', 'item_2', 'item_3', 'item_4', 'item_5', 'item_neutral', 'heroes', 'leaver_status'];
+  const STEAM64 = 76561197960265728n;
+
+  /** Ссылка на профиль Steam / OpenDota / Dotabuff / STRATZ, SteamID64 или Friend ID → account_id. */
+  function parseAccount(s) {
+    s = String(s || '').trim();
+    let m = s.match(/(7656119\d{10})/);
+    if (m) return Number(BigInt(m[1]) - STEAM64);
+    m = s.match(/(?:opendota\.com|dotabuff\.com|stratz\.com)\/players\/(\d+)/i);
+    if (m) return Number(m[1]);
+    m = s.match(/^\[?U:1:(\d+)\]?$/i);
+    if (m) return Number(m[1]);
+    if (/^\d{1,10}$/.test(s) && Number(s) > 0 && Number(s) < 4294967295) return Number(s);
+    if (/steamcommunity\.com\/id\//i.test(s)) return 'vanity';
+    return null;
+  }
+
+  function toRun(x, acc) {
+    const mates = x.heroes ? Object.values(x.heroes).filter((h) => h && h.hero_id) : [];
+    const radiant = (x.player_slot | 0) < 128;
+    const won = !!x.radiant_win === radiant;
+    const db = DATA.matches.find((m) => m.id === x.match_id);
+    const r = {
+      id: x.match_id, t: x.start_time | 0, h: x.hero_id, d: x.duration | 0, won,
+      completed: won && (x.duration | 0) >= DC.MIN_DURATION && (x.level | 0) >= DC.MIN_LEVEL,
+      party: mates.length || 4, lh: x.last_hits | 0, gpm: x.gold_per_min | 0, xpm: x.xp_per_min | 0,
+      hl: x.hero_healing | 0, de: x.deaths | 0, lv: x.level | 0,
+      it: [x.item_0, x.item_1, x.item_2, x.item_3, x.item_4, x.item_5].map((v) => v | 0), nt: x.item_neutral | 0,
+      mates: mates.map((h) => h.account_id).filter((a) => a && a !== acc && a !== 4294967295),
+      df: db && db.df >= 1 ? db.df : undefined,
+    };
+    r.sc = DC.scoreRun(r, HS);
+    return r;
+  }
+
+  async function loadPlayer(id, force) {
+    if (!force && PCACHE.has(id)) return PCACHE.get(id);
+    const q = PROJ.map((p) => 'project=' + p).join('&');
+    const [prof, list] = await Promise.all([
+      fetch(`${OD}/players/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`${OD}/players/${id}/matches?significant=0&game_mode=${DC.EVENT_GAME_MODE}&${q}`).then((r) => { if (!r.ok) throw new Error('OpenDota ответила ' + r.status); return r.json(); }),
+    ]);
+    const runs = (Array.isArray(list) ? list : []).filter((x) => (x.start_time | 0) >= DC.MODE_START).map((x) => toRun(x, id)).sort((a, b) => b.t - a.t);
+    const P = { id, prof: prof && prof.profile, runs, at: Date.now() };
+    PCACHE.set(id, P);
+    return P;
+  }
+
+  function emblem(tier, div, size) {
+    const T = DC.RANK_TIERS[tier] || DC.RANK_TIERS[0];
+    const pts = [];
+    for (let i = 0; i < 24; i++) { const a = (Math.PI * 2 * i) / 24 - Math.PI / 2, rr = i % 2 ? 41 : 48; pts.push((50 + rr * Math.cos(a)).toFixed(1) + ',' + (50 + rr * Math.sin(a)).toFixed(1)); }
+    const stars = Array.from({ length: Math.min(tier + 1, 8) }, (_, i) => { const a = Math.PI + (Math.PI * (i + 1)) / (Math.min(tier + 1, 8) + 1); return `<circle cx="${(50 + 30 * Math.cos(a)).toFixed(1)}" cy="${(50 - 30 * Math.sin(a)).toFixed(1)}" r="2.4" fill="${T.c}"/>`; }).join('');
+    const roman = ['', 'I', 'II', 'III'][div] || '';
+    return `<svg class="emblem" width="${size}" height="${size}" viewBox="0 0 100 100" role="img" aria-label="${esc(T.n)}${roman ? ' ' + roman : ''}">
+      <polygon points="${pts.join(' ')}" fill="${T.c}" opacity=".9"/><circle cx="50" cy="50" r="36" fill="#14181e" stroke="${T.c}" stroke-width="2"/>
+      ${stars}<text x="50" y="${roman ? 60 : 63}" text-anchor="middle" font-family="Forum, serif" font-size="${roman ? 26 : 34}" fill="${T.c}">${roman || '★'}</text></svg>`;
+  }
+  const gradeChip = (sc) => (sc ? `<span class="gr gr-${sc.grade.k}" title="${sc.score} из 1000">${esc(sc.grade.n)}</span>` : '<span class="gr gr-n" title="Средние показатели этого героя ещё собираются">—</span>');
+  const pctTxt = (p) => Math.round(p * 100) + '%';
+
+  function achievements(runs) {
+    const done = runs.filter((r) => r.completed);
+    const byHero = {};
+    for (const r of runs) byHero[r.h] = (byHero[r.h] || 0) + 1;
+    const heroesDone = new Set(done.map((r) => r.h)).size;
+    return [
+      ['Первый выход', 'Пройти Балаган до конца', done.length > 0],
+      ['Чистая работа', 'Пройти забег без единой смерти', done.some((r) => r.de === 0)],
+      ['Под куполом', 'Пройти быстрее 25 минут', done.some((r) => r.d < 1500)],
+      ['Любимец публики', 'Получить оценку «Овации»', runs.some((r) => r.sc && r.sc.grade.k === 's')],
+      ['Многоликий', 'Пройти на 5 разных героях', heroesDone >= 5],
+      ['Верный герой', 'Сыграть 15 забегов одним героем', Object.values(byHero).some((n) => n >= 15)],
+      ['Марафонец', 'Сыграть 50 забегов', runs.length >= 50],
+      ['Король кукол', 'Пройти на сложности «Король кукол» или выше', done.some((r) => r.df >= 5)],
+    ];
+  }
+
+  function viewMeForm(main, msg) {
+    main.innerHTML = `<div class="wrap page me-login">
+      <h1 class="me-h1">Личный кабинет</h1>
+      <p class="lead">Вставьте ссылку на свой профиль — сайт соберёт все ваши забеги Балагана безумия, посчитает ранг, лучших героев, любимые предметы и разберёт сильные стороны.</p>
+      <form id="meform" class="me-form"><input class="inp" id="meinp" autocomplete="off" placeholder="steamcommunity.com/profiles/7656119…, ссылка OpenDota или Friend ID">
+        <button type="submit" class="btn">Открыть кабинет</button></form>
+      ${msg ? `<p class="me-err">${msg}</p>` : ''}
+      <div class="me-help"><b>Что подойдёт</b>
+        <p>Ссылка на профиль Steam с цифрами (…/profiles/7656119…), ссылка на профиль OpenDota, Dotabuff или STRATZ, либо Friend ID — число из профиля Dota 2 (под аватаркой).</p>
+        <p>Короткая ссылка вида …/id/ник не подойдёт: её может расшифровать только сервер Steam. Откройте профиль Steam, нажмите правой кнопкой и скопируйте адрес страницы — или возьмите Friend ID.</p>
+        <p>В Dota 2 должна быть включена настройка «Общедоступная история матчей», иначе OpenDota не видит ваши игры.</p>
+        <p><a href="#/rank">Как считается ранг</a></p></div></div>`;
+    $('#meform').onsubmit = (e) => {
+      e.preventDefault();
+      const a = parseAccount($('#meinp').value);
+      if (a === 'vanity') return viewMeForm(main, 'Это короткая ссылка Steam — по ней нельзя узнать номер аккаунта без сервера. Вставьте ссылку с цифрами или Friend ID.');
+      if (!a) return viewMeForm(main, 'Не получилось распознать профиль. Проверьте ссылку или вставьте Friend ID.');
+      meSet(a); go('#/p/' + a);
+    };
+  }
+
+  async function viewPlayer(main, id) {
+    main.innerHTML = `<div class="wrap page"><p class="muted">Собираю забеги игрока ${id}…</p></div>`;
+    let P;
+    try { P = await loadPlayer(id); } catch (e) {
+      main.innerHTML = `<div class="wrap page"><div class="empty"><b>Не удалось загрузить игры</b>${esc(e.message)}. Попробуйте обновить страницу через минуту.</div></div>`;
+      return;
+    }
+    const mine = meGet() === id;
+    const name = (P.prof && P.prof.personaname) || DATA.names[id] || 'Игрок ' + id;
+    const runs = P.runs, done = runs.filter((r) => r.completed), fast = done.filter((r) => r.d <= DC.MAX_DURATION);
+    const R = DC.rating(runs);
+    const scored = runs.filter((r) => r.sc);
+    const noBase = runs.length && !scored.length;
+
+    const head = `<div class="me-head">
+      ${P.prof && P.prof.avatarfull ? `<img class="ava" src="${esc(P.prof.avatarfull)}" alt="">` : '<div class="ava"></div>'}
+      <div><h1>${esc(name)}</h1><div class="ext"><a href="https://www.opendota.com/players/${id}" target="_blank" rel="noopener">OpenDota</a><a href="https://stratz.com/players/${id}" target="_blank" rel="noopener">STRATZ</a><a href="https://steamcommunity.com/profiles/${(BigInt(id) + STEAM64).toString()}" target="_blank" rel="noopener">Steam</a></div></div>
+      <div class="me-act">${mine ? `<button class="btn ghost" id="melogout">Сменить профиль</button>` : `<button class="btn ghost" id="meset">Это мой профиль</button>`}<button class="btn ghost" id="merefresh">Обновить</button></div></div>`;
+
+    if (!runs.length) {
+      main.innerHTML = `<div class="wrap page">${head}<div class="empty"><b>Забегов Балагана не найдено</b>OpenDota не видит игр этого профиля в режиме. Если вы играли — проверьте, что в настройках Dota 2 включена «Общедоступная история матчей», и обновите страницу через несколько минут.</div></div>`;
+      bindMe(id);
+      return;
+    }
+
+    // ранг
+    let rank;
+    if (noBase) rank = `<div class="rankcard"><div><h2>Ранг Балагана</h2><p class="muted">Средние показатели героев ещё собираются — ранг откроется после ближайшего обновления данных (обычно в течение часа).</p></div></div>`;
+    else if (R.calib != null) rank = `<div class="rankcard">${emblem(0, 0, 112)}<div><h2>Калибровка: ${R.calib} из ${R.need}</h2><p class="muted">Ранг появится после ${R.need} оценённых забегов.</p></div></div>`;
+    else rank = `<div class="rankcard" style="--tc:${R.color}">${emblem(R.tier, R.div, 128)}
+        <div class="rk-main"><span class="rk-lbl">Ранг Балагана</span><h2>${esc(R.name)}${R.div ? ' ' + ['', 'I', 'II', 'III'][R.div] : ''}</h2>
+          <div class="rk-num"><b>${R.r}</b> рейтинга</div>
+          ${R.next ? `<div class="rk-bar"><i style="width:${Math.round(R.prog * 100)}%"></i></div><p class="muted">До ранга «${esc(R.nextName)}» — ${R.next - R.r} очков рейтинга.</p>` : '<p class="muted">Высший ранг режима.</p>'}
+          <p class="mini-note">Рейтинг: 70% — средняя оценка 10 лучших забегов, 30% — 10 последних. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
+
+    const best = done.length ? Math.min(...done.map((r) => r.d)) : 0;
+    const avgSc = scored.length ? Math.round(scored.reduce((a, r) => a + r.sc.score, 0) / scored.length) : 0;
+    const ledger = `<div class="ledger me-ledger">
+      <div><b>${num(runs.length)}</b><span>забегов</span></div>
+      <div><b>${num(done.length)}</b><span>пройдено (${pct(done.length, runs.length)})</span></div>
+      <div><b>${num(fast.length)}</b><span>за 40 минут</span></div>
+      <div><b>${best ? DC.fmtTime(best) : '—'}</b><span>лучшее время</span></div>
+      <div><b>${num(done.filter((r) => r.de === 0).length)}</b><span>без смертей</span></div>
+      ${avgSc ? `<div><b>${avgSc}</b><span>средняя оценка</span></div>` : ''}</div>`;
+
+    // разбор сильных сторон
+    let skills = '';
+    if (scored.length) {
+      const rows = DC.RANK_METRICS.map((M) => {
+        const ps = scored.map((r) => r.sc.parts[M.k]).filter((x) => x != null);
+        if (!ps.length) return '';
+        const p = ps.reduce((a, b) => a + b, 0) / ps.length;
+        const verdict = p >= 0.65 ? 'сильная сторона' : p <= 0.4 ? 'есть что подтянуть' : 'на уровне';
+        return `<div class="skillrow"><span class="sk-n">${esc(M.t)}</span><div class="sk-bar"><i style="width:${Math.round(p * 100)}%"></i><em style="left:50%"></em></div><span class="sk-v">лучше, чем у ${pctTxt(p)} <small>${verdict}</small></span></div>`;
+      }).join('');
+      const sp = scored.filter((r) => r.sc.speed != null).map((r) => r.sc.speed);
+      const speedRow = sp.length ? (() => { const p = sp.reduce((a, b) => a + b, 0) / sp.length; return `<div class="skillrow"><span class="sk-n">Скорость</span><div class="sk-bar"><i style="width:${Math.round(p * 100)}%"></i><em style="left:50%"></em></div><span class="sk-v">быстрее, чем ${pctTxt(p)} прохождений <small>${p >= 0.65 ? 'сильная сторона' : p <= 0.4 ? 'есть что подтянуть' : 'на уровне'}</small></span></div>`; })() : '';
+      skills = `<h2 class="sec-title">Разбор игры</h2><p class="muted" style="margin-top:-6px">Сравнение с игроками на тех же героях в пройденных забегах. Черта посередине — средний игрок.</p><div class="skills-box">${rows}${speedRow}</div>`;
+    }
+
+    // лучшие забеги
+    const top = [...runs].sort((a, b) => (b.sc ? b.sc.score : -1) - (a.sc ? a.sc.score : -1) || a.d - b.d).slice(0, 6);
+    const bestRuns = `<h2 class="sec-title">Лучшие забеги</h2><div class="runcards">${top.map((r) => `<a class="runcard" href="#/match/${r.id}">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${r.completed ? 'пройден за ' + DC.fmtTime(r.d) : 'не пройден'}${r.df ? ', ' + DC.diffName(r.df) : ''}</span><span>${dateOf(r.t)}</span></div><div class="rc-sc">${gradeChip(r.sc)}${r.sc ? `<small>${r.sc.score}</small>` : ''}</div></a>`).join('')}</div>`;
+
+    // герои
+    const hs = {};
+    for (const r of runs) {
+      const x = hs[r.h] || (hs[r.h] = { h: r.h, g: 0, w: 0, sc: [], best: 0, lhm: 0 });
+      x.g++; if (r.completed) { x.w++; if (!x.best || r.d < x.best) x.best = r.d; }
+      if (r.sc) x.sc.push(r.sc.score);
+      x.lhm += r.lh / Math.max(1, r.d / 60);
+    }
+    const hl = Object.values(hs).map((x) => ({ ...x, avg: x.sc.length ? x.sc.reduce((a, b) => a + b, 0) / x.sc.length : -1 })).sort((a, b) => b.avg - a.avg || b.g - a.g);
+    const heroesTbl = `<h2 class="sec-title">Герои</h2><div class="scroll"><table class="tbl"><thead><tr><th>Герой</th><th>Забегов</th><th>Пройдено</th><th>Средняя оценка</th><th>Лучшее время</th><th>Крипов в минуту</th></tr></thead><tbody>
+      ${hl.map((x) => `<tr><td><a class="solo" href="#/hero/${x.h}" style="text-decoration:none;color:inherit">${heroImg(x.h)}<div><b>${esc(heroName(x.h))}</b></div></a></td><td>${x.g}</td><td>${x.w} (${pct(x.w, x.g)})</td><td>${x.avg >= 0 ? `${gradeChip({ score: Math.round(x.avg), grade: DC.gradeOf(x.avg) })} ${Math.round(x.avg)}` : '—'}</td><td>${x.best ? DC.fmtTime(x.best) : '—'}</td><td>${(x.lhm / x.g).toFixed(1)}</td></tr>`).join('')}
+      </tbody></table></div>`;
+
+    // любимые предметы
+    const ic = {};
+    for (const r of runs) for (const it of new Set(r.it)) if (it && !DC.JUNK_ITEMS.has(it)) ic[it] = (ic[it] || 0) + 1;
+    const fav = Object.entries(ic).sort((a, b) => b[1] - a[1]).slice(0, 18);
+    const items = fav.length ? `<h2 class="sec-title">Любимые предметы</h2><p class="muted" style="margin-top:-6px">Чаще всего в инвентаре к концу забега.</p><div class="favitems">${fav.map(([id, n]) => `<div class="fi">${itemSlot(Number(id))}<span>${pct(n, runs.length)}</span></div>`).join('')}</div>` : '';
+
+    // напарники
+    const mc = {};
+    for (const r of runs) for (const a of r.mates) mc[a] = (mc[a] || 0) + 1;
+    const mates = Object.entries(mc).sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const matesHtml = mates.length ? `<h2 class="sec-title">С кем вы играете</h2><div class="mates-row">${mates.map(([a, n]) => `<a class="mate-chip" href="#/p/${a}" data-acc="${a}"><b>${esc(DATA.names[a] || 'Игрок ' + a)}</b><span>${n} ${n % 10 === 1 && n % 100 !== 11 ? 'забег' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'забега' : 'забегов'} вместе</span></a>`).join('')}</div>` : '';
+
+    // достижения
+    const ach = achievements(runs);
+    const achHtml = `<h2 class="sec-title">Достижения</h2><div class="achv">${ach.map(([n, d, ok]) => `<div class="ac ${ok ? 'ok' : ''}"><b>${esc(n)}</b><span>${esc(d)}</span></div>`).join('')}</div>`;
+
+    // места в рекордах
+    const inRec = DATA.matches.filter((m) => m.p.some((p) => p.a === id));
+    let recHtml = '';
+    if (inRec.length) {
+      const badges = [];
+      for (const c of DC.CATEGORIES) for (const m of inRec) {
+        const rk = DC.rankOf(c, DATA.matches, m);
+        if (rk && rk.rank <= DC.TOP && (c.group === 'team' || (rk.p && rk.p.a === id))) badges.push(`<a class="badge ${rk.rank <= 3 ? 'gold' : ''}" href="#/match/${m.id}"><b>${rk.rank}</b>${esc(c.title)}</a>`);
+      }
+      if (badges.length) recHtml = `<h2 class="sec-title">Места в рекордах</h2><div class="badges">${badges.slice(0, 30).join('')}</div>`;
+    }
+
+    // все забеги
+    const listRows = (arr) => arr.map((r) => `<tr class="clk" data-href="#/match/${r.id}"><td>${dateOf(r.t)}</td><td><span class="solo">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${partyLbl(r.party)}</span></div></span></td><td class="${r.completed ? 'ok' : 'bad'}">${r.completed ? 'пройден' : r.won ? 'досрочно' : 'не пройден'}</td><td>${DC.fmtTime(r.d)}</td><td>${r.de}</td><td>${num(r.lh)}</td><td>${gradeChip(r.sc)}${r.sc ? ` <small class="muted">${r.sc.score}</small>` : ''}</td></tr>`).join('');
+    const allRuns = `<h2 class="sec-title">Все забеги</h2><div class="scroll"><table class="tbl runs"><thead><tr><th>Дата</th><th>Герой</th><th>Итог</th><th>Время</th><th>Смерти</th><th>Крипы</th><th>Оценка</th></tr></thead><tbody id="runbody">${listRows(runs.slice(0, 25))}</tbody></table></div>${runs.length > 25 ? `<p><button class="btn ghost" id="morebtn">Показать все ${runs.length}</button></p>` : ''}`;
+
+    main.innerHTML = `<div class="wrap page">${head}${rank}${ledger}${skills}${bestRuns}${heroesTbl}${items}${matesHtml}${recHtml}${achHtml}${allRuns}
+      <p class="note">Данные об играх — OpenDota. Сложность видна только у забегов из базы рекордов, остальным в оценке засчитывается средняя.</p></div>`;
+    bindMe(id);
+    main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = () => go(tr.dataset.href)));
+    if ($('#morebtn')) $('#morebtn').onclick = () => { $('#runbody').innerHTML = listRows(runs); $('#morebtn').remove(); main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = () => go(tr.dataset.href))); };
+    // ники напарников подтягиваем после отрисовки
+    for (const [a] of mates.slice(0, 6)) {
+      if (DATA.names[a]) continue;
+      fetch(`${OD}/players/${a}`).then((r) => r.json()).then((j) => { const n = j && j.profile && j.profile.personaname; if (n) { DATA.names[a] = n; const el = main.querySelector(`[data-acc="${a}"] b`); if (el) el.textContent = n; } }).catch(() => {});
+    }
+  }
+  function bindMe(id) {
+    if ($('#melogout')) $('#melogout').onclick = () => { meSet(0); go('#/me'); };
+    if ($('#meset')) $('#meset').onclick = () => { meSet(id); render(); };
+    if ($('#merefresh')) $('#merefresh').onclick = async () => { PCACHE.delete(id); render(); };
+  }
+
+  function viewRankInfo(main) {
+    const tiers = DC.RANK_TIERS.map((t, i) => `<div class="tierrow">${emblem(i, i + 1 < DC.RANK_TIERS.length ? 2 : 0, 56)}<div><b>${esc(t.n)}</b><span>${i + 1 < DC.RANK_TIERS.length ? `рейтинг ${t.r}–${DC.RANK_TIERS[i + 1].r - 1}` : `рейтинг ${t.r} и выше`}</span></div></div>`).join('');
+    const grades = DC.GRADES.map((g, i) => `<div class="gradeinfo">${gradeChip({ score: g.s, grade: g })}<span>${i ? `${g.s}–${DC.GRADES[i - 1].s - 1}` : `${g.s}–1000`}</span></div>`).join('');
+    main.innerHTML = `<div class="wrap page rankinfo"><a class="back" href="#/me">‹ В кабинет</a>
+      <h1 class="me-h1">Как считается ранг Балагана</h1>
+      <p class="lead">Каждый забег получает оценку от 0 до 1000. Ранг зависит от того, как вы играете на своих героях, как быстро проходите карнавал и насколько чисто это делаете.</p>
+      <h2 class="sec-title">Оценка забега</h2>
+      <div class="formula">
+        <div><b>55% — вклад</b><p>Ваши показатели сравниваются со средними по <em>тому же герою</em> во всех пройденных забегах: крипы в минуту (28%), смерти за 10 минут (28%, чем меньше — тем лучше), золото в минуту (18%), лечение в минуту (16%) и опыт в минуту (10%). Лечение весит столько, насколько герой лекарь: у Dazzle оно важно, у Sniper почти не учитывается.</p></div>
+        <div><b>30% — результат</b><p>Пройденный забег сразу даёт треть этой части, остальное — за скорость: насколько ваше прохождение быстрее других забегов тем же составом. Непройденный забег оценивается только по вкладу и не выше 400.</p></div>
+        <div><b>15% — шоу</b><p>Половина — за забег без единой смерти, половина — за сложность: от Клоуна до Короля кукол и выше. Если сложность неизвестна, засчитывается средняя.</p></div>
+      </div>
+      <h2 class="sec-title">Оценки</h2><div class="grades">${grades}</div>
+      <h2 class="sec-title">Рейтинг и ранги</h2>
+      <p>Рейтинг = 70% средней оценки 10 лучших забегов + 30% средней оценки 10 последних. Так ранг отражает и ваш потолок, и текущую форму. Для ранга нужно минимум 5 оценённых забегов. Внутри ранга три ступени — I, II и III.</p>
+      <div class="tiers">${tiers}</div></div>`;
   }
 
   // ================= ГЕРОИ =================

@@ -109,6 +109,14 @@ class Store {
     const A = (this.state.heroAgg = this.state.heroAgg || {});
     const inc = (o, k) => { const r = o[k] || (o[k] = [0, 0]); r[0]++; if (won) r[1]++; };
     const heroes = raw.players.map((p) => p.hero_id);
+    // для ранга: средние показатели героев и распределение времени прохождения (только пройденные забеги)
+    const done = DC.isCompleted(raw);
+    if (done) {
+      const R = (this.state.runDur = this.state.runDur || {});
+      const party = heroes.filter(Boolean).length;
+      const hist = R[party] || (R[party] = new Array(DC.DUR_BINS).fill(0));
+      hist[Math.min(DC.DUR_BINS - 1, Math.max(0, Math.floor(((raw.duration | 0) - 900) / DC.DUR_STEP)))]++;
+    }
     for (const p of raw.players) {
       const h = p.hero_id;
       if (!h) continue;
@@ -122,14 +130,28 @@ class Store {
       if (key) inc(a.ab, key);
       inc(a.fv, p.hero_variant | 0);
       for (const h2 of heroes) if (h2 && h2 !== h) inc(a.pr, h2);
+      if (done) {
+        const m = DC.runMetrics({ d: raw.duration, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing, de: p.deaths });
+        const b = a.bl || (a.bl = { n: 0, s: [0, 0, 0, 0, 0], q: [0, 0, 0, 0, 0] });
+        b.n++;
+        DC.RANK_METRICS.forEach((M, i) => { const x = m[M.k] || 0; b.s[i] += x; b.q[i] += x * x; });
+      }
     }
   }
   saveHeroStats() {
     const s = this.state, A = s.heroAgg || {};
     const trim = (o, n) => Object.fromEntries(Object.entries(o).sort((x, y) => y[1][0] - x[1][0]).slice(0, n));
     const heroes = {};
-    for (const [h, a] of Object.entries(A)) heroes[h] = { g: a.g, w: a.w, d: a.d, it: trim(a.it, 80), ab: trim(a.ab, 12), fv: a.fv, pr: trim(a.pr, 40) };
-    writeJSON(HERO_OUT, { generatedAt: Math.floor(Date.now() / 1000), od: s.odHeroes || null, odAt: s.odHeroesAt || 0, heroes });
+    const r2 = (x) => Math.round(x * 100) / 100;
+    for (const [h, a] of Object.entries(A)) {
+      heroes[h] = { g: a.g, w: a.w, d: a.d, it: trim(a.it, 80), ab: trim(a.ab, 12), fv: a.fv, pr: trim(a.pr, 40) };
+      const b = a.bl;
+      if (b && b.n) {
+        const mu = b.s.map((x) => x / b.n);
+        heroes[h].bl = { n: b.n, mu: mu.map(r2), sd: b.q.map((q, i) => r2(Math.sqrt(Math.max(0, q / b.n - mu[i] * mu[i])))) };
+      }
+    }
+    writeJSON(HERO_OUT, { generatedAt: Math.floor(Date.now() / 1000), od: s.odHeroes || null, odAt: s.odHeroesAt || 0, heroes, runs: s.runDur || {} });
   }
   save(cfg) {
     this.saveHeroStats();
@@ -511,6 +533,8 @@ async function difficultyPass(cfg, store, deadline) {
   if (!fs.existsSync(DIFF_TOOL)) return 0;
   const s = store.state;
   const D = (s.diff = s.diff || { saltTried: {}, fails: {} });
+  // версия 2: записи Valve оказались в zstd — сбрасываем неудачные попытки старой версии
+  if (D.v !== 2) { for (const m of store.matches) if (m.df === -1) delete m.df; D.fails = {}; D.v = 2; }
   // 1) адрес записи для уже разобранных матчей, где его ещё нет (повторный запрос к OpenDota бесплатный)
   const needSalt = store.matches.filter((m) => m.df === undefined && !m.rs && (m.px === 0 || m.px === 1) && !D.saltTried[m.id]).slice(0, 80);
   let salted = 0;

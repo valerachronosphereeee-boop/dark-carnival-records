@@ -33,6 +33,8 @@
         gpm: num(p.gold_per_min),
         nw: num(p.net_worth),
         lv: num(p.level),
+        xp: num(p.xp_per_min) || undefined,
+        hl: p.hero_healing != null ? num(p.hero_healing) : undefined,
         it: [p.item_0, p.item_1, p.item_2, p.item_3, p.item_4, p.item_5].map(num),
         bp: [p.backpack_0, p.backpack_1, p.backpack_2].map(num),
         nt: num(p.item_neutral),
@@ -269,6 +271,136 @@
     return matches.filter((m) => keep.has(m.id));
   }
 
+  // ---------- ранг Балагана ----------
+  // Оценка забега (0–1000) = 55% «вклад» + 30% «результат» + 15% «шоу».
+  // Вклад — насколько игрок сыграл лучше средних показателей ЭТОГО героя в пройденных забегах
+  // (крипы, золото, опыт, хил и смерти в минуту; каждый показатель переводится в процентиль).
+  // Результат — пройден ли забег и насколько быстро относительно всех прохождений тем же составом.
+  // Шоу — забег без смертей и сложность (если известна).
+  const RANK_METRICS = [
+    { k: 'lhm', t: 'Фарм крипов', u: 'крипов в минуту', w: 0.28, dir: 1 },
+    { k: 'gpm', t: 'Золото', u: 'золота в минуту', w: 0.18, dir: 1 },
+    { k: 'xpm', t: 'Опыт', u: 'опыта в минуту', w: 0.10, dir: 1 },
+    { k: 'hlm', t: 'Лечение', u: 'хила в минуту', w: 0.16, dir: 1 },
+    { k: 'dpm', t: 'Выживание', u: 'смертей за 10 минут', w: 0.28, dir: -1 },
+  ];
+  const RANK_TIERS = [
+    { r: 0, n: 'Зритель', c: '#8b95a3' },
+    { r: 450, n: 'Билетёр', c: '#a9845c' },
+    { r: 540, n: 'Жонглёр', c: '#5aa08c' },
+    { r: 610, n: 'Акробат', c: '#5b97c9' },
+    { r: 670, n: 'Фокусник', c: '#9476d4' },
+    { r: 730, n: 'Укротитель', c: '#d0714f' },
+    { r: 790, n: 'Шпрехшталмейстер', c: '#c9a556' },
+    { r: 850, n: 'Хозяин балагана', c: '#f0dc9a' },
+  ];
+  const GRADES = [
+    { s: 850, n: 'Овации', k: 's' },
+    { s: 720, n: 'Браво', k: 'a' },
+    { s: 580, n: 'Аплодисменты', k: 'b' },
+    { s: 420, n: 'Сдержанно', k: 'c' },
+    { s: 0, n: 'Свист', k: 'd' },
+  ];
+  const DUR_STEP = 30, DUR_BINS = 91;  // гистограмма длительности пройденных забегов: 15:00 … 60:00+
+
+  function runMetrics(r) {
+    const min = Math.max(1, (r.d || 0) / 60);
+    const v = (x) => (x == null || isNaN(x) ? null : +x);
+    return {
+      lhm: r.lh == null ? null : r.lh / min,
+      gpm: v(r.gpm),
+      xpm: v(r.xpm) || null,
+      hlm: r.hl == null ? null : r.hl / min,
+      dpm: r.de == null ? null : r.de / (min / 10),
+    };
+  }
+  function phi(z) {
+    const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * Math.exp((-z * z) / 2);
+    const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+    return z > 0 ? 1 - p : p;
+  }
+  function heroBaseline(HS, h) {
+    const b = HS && HS.heroes && HS.heroes[h] && HS.heroes[h].bl;
+    return b && b.n >= 20 ? b : null;
+  }
+  /** Насколько герой — лекарь: доля его среднего хила от «эталонного» лекаря режима (0.1…1). */
+  function healShare(HS, h) {
+    const all = Object.values((HS && HS.heroes) || {}).map((x) => x.bl).filter((b) => b && b.n >= 20).map((b) => b.mu[3]).sort((a, b) => a - b);
+    const b = heroBaseline(HS, h);
+    if (!b || !all.length) return 0.5;
+    const ref = all[Math.floor(all.length * 0.8)] || all[all.length - 1] || 1;
+    return Math.max(0.1, Math.min(1, b.mu[3] / (ref || 1)));
+  }
+  /** Доля пройденных забегов (тем же составом), которые были МЕДЛЕННЕЕ этого. */
+  function speedPct(HS, party, d) {
+    const R = (HS && HS.runs) || {};
+    const hist = R[party] || R[4] || null;
+    if (!hist) return 0.5;
+    const total = hist.reduce((a, b) => a + b, 0);
+    if (!total) return 0.5;
+    const pos = (d - 900) / DUR_STEP;
+    let below = 0;
+    for (let i = 0; i < hist.length; i++) {
+      if (i + 1 <= pos) below += hist[i];
+      else { if (i < pos) below += hist[i] * (pos - i); break; }
+    }
+    return Math.max(0, Math.min(1, 1 - below / total));
+  }
+  function gradeOf(score) { return GRADES.find((g) => score >= g.s) || GRADES[GRADES.length - 1]; }
+  /**
+   * Оценить забег игрока. r = { h, d, completed, party, lh, gpm, xpm, hl, de, df }.
+   * Возвращает null, пока для героя не набрано средних показателей.
+   */
+  function scoreRun(r, HS) {
+    const b = heroBaseline(HS, r.h);
+    if (!b) return null;
+    const m = runMetrics(r);
+    const parts = {};
+    let acc = 0, ws = 0;
+    RANK_METRICS.forEach((M, i) => {
+      const x = m[M.k];
+      if (x == null) return;
+      const mu = b.mu[i], sd = Math.max(b.sd[i], Math.abs(mu) * 0.12, M.k === 'dpm' ? 0.25 : 1);
+      const z = Math.max(-3, Math.min(3, ((x - mu) / sd) * M.dir));
+      const p = phi(z);
+      const w = M.w * (M.k === 'hlm' ? healShare(HS, r.h) : 1);
+      parts[M.k] = p; acc += w * p; ws += w;
+    });
+    if (!ws) return null;
+    const perf = acc / ws;
+    let score, speed = null;
+    if (!r.completed) score = Math.round(1000 * 0.4 * perf);
+    else {
+      speed = speedPct(HS, r.party || 4, r.d);
+      const res = 0.35 + 0.65 * speed;
+      const dfk = r.df >= 1 ? Math.max(0, Math.min(1, (r.df - 1) / 4)) : 0.5;
+      const show = 0.5 * (r.de === 0 ? 1 : 0) + 0.5 * dfk;
+      score = Math.round(1000 * (0.55 * perf + 0.3 * res + 0.15 * show));
+    }
+    return { score, perf, speed, parts, grade: gradeOf(score) };
+  }
+  /** Рейтинг игрока: 70% — среднее 10 лучших оценок, 30% — среднее 10 последних. Нужно 5+ оценённых забегов. */
+  function rating(runs) {
+    const sc = runs.filter((r) => r.sc).sort((a, b) => b.t - a.t);
+    if (sc.length < 5) return { calib: sc.length, need: 5 };
+    const avg = (a) => a.reduce((s, x) => s + x.sc.score, 0) / a.length;
+    const best = [...sc].sort((a, b) => b.sc.score - a.sc.score).slice(0, 10);
+    const R = Math.round(0.7 * avg(best) + 0.3 * avg(sc.slice(0, 10)));
+    return { r: R, n: sc.length, best: avg(best), recent: avg(sc.slice(0, 10)), ...tierOf(R) };
+  }
+  function tierOf(R) {
+    let i = 0;
+    while (i + 1 < RANK_TIERS.length && R >= RANK_TIERS[i + 1].r) i++;
+    const t = RANK_TIERS[i], next = RANK_TIERS[i + 1];
+    let div = 0, prog = 1;
+    if (next) {
+      const span = next.r - t.r;
+      div = Math.min(3, 1 + Math.floor(((R - t.r) / span) * 3));
+      prog = (R - t.r) / span;
+    }
+    return { tier: i, name: t.n, color: t.c, div, prog, next: next ? next.r : null, nextName: next ? next.n : null };
+  }
+
   function fmtTime(s) {
     s = Math.round(s);
     const h = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
@@ -281,7 +413,7 @@
     return Math.round(v).toLocaleString('ru-RU');
   }
 
-  const api = { DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
+  const api = { RANK_METRICS, RANK_TIERS, GRADES, DUR_STEP, DUR_BINS, runMetrics, scoreRun, rating, tierOf, gradeOf, speedPct, DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
     normalize, parsedStats, attachParsed, keyAbility, isEventMatch, isCompleted, isCompletedCompact, qualifies,
     entriesFor, top, rankOf, prune, fmtTime, fmtValue };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

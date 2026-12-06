@@ -436,6 +436,16 @@
       <polygon points="${pts.join(' ')}" fill="${T.c}" opacity=".9"/><circle cx="50" cy="50" r="36" fill="#14181e" stroke="${T.c}" stroke-width="2"/>
       ${stars}<text x="50" y="${roman ? 60 : 63}" text-anchor="middle" font-family="Forum, serif" font-size="${roman ? 26 : 34}" fill="${T.c}">${roman || '★'}</text></svg>`;
   }
+  const mmrTxt = (d) => (d == null ? '—' : (d > 0 ? '+' : '') + d);
+  /** Маленький график MMR по забегам (от первого к последнему). */
+  function mmrSpark(runs) {
+    const pts = [DC.MMR_START];
+    for (const r of [...runs].sort((a, b) => a.t - b.t)) { const d = DC.runMmr(r); if (d != null) pts.push(pts[pts.length - 1] + d); }
+    if (pts.length < 3) return '';
+    const lo = Math.min(...pts), hi = Math.max(...pts), W = 460, H = 54, sx = W / (pts.length - 1), sy = (H - 6) / Math.max(1, hi - lo);
+    const d = pts.map((v, i) => `${i ? 'L' : 'M'}${(i * sx).toFixed(1)},${(H - 3 - (v - lo) * sy).toFixed(1)}`).join('');
+    return `<svg class="mmr-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="MMR по забегам: от ${pts[0]} до ${pts[pts.length - 1]}"><path d="${d}" fill="none" stroke="var(--tc)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+  }
   const gradeChip = (sc) => (sc ? `<span class="gr gr-${sc.grade.k}" title="${sc.score} из 1000">${esc(sc.grade.n)}</span>` : '<span class="gr gr-n" title="Средние показатели этого героя ещё собираются">—</span>');
   const pctTxt = (p) => Math.round(p * 100) + '%';
 
@@ -506,15 +516,16 @@
     const lb = await loadLB();
     const place = lb.pos.get(id);
     const emb = (html) => `<div class="emb-wrap">${html}${place ? `<a class="lbpos" href="#/top?find=${id}" title="Место в таблице лидеров">#${place}</a>` : ''}</div>`;
-    const lbLine = place ? `<p class="lbline">Место <b>#${place}</b> в <a href="#/top?find=${id}">таблице лидеров</a></p>` : lb.cutoff ? `<p class="mini-note">В <a href="#/top">таблицу лидеров</a> (топ-1000) попадают игроки с рейтингом от ${lb.cutoff}.</p>` : '';
+    const lbLine = place ? `<p class="lbline">Место <b>#${place}</b> в <a href="#/top?find=${id}">таблице лидеров</a></p>` : lb.cutoff ? `<p class="mini-note">В <a href="#/top">таблицу лидеров</a> (топ-1000) попадают игроки с MMR от ${num(lb.cutoff)}.</p>` : '';
     let rank;
     if (noBase) rank = `<div class="rankcard"><div><h2>Ранг Балагана</h2><p class="muted">Средние показатели героев ещё собираются — ранг откроется после ближайшего обновления данных (обычно в течение часа).</p></div></div>`;
-    else if (R.calib != null) rank = `<div class="rankcard">${emblem(0, 0, 112)}<div><h2>Калибровка: ${R.calib} из ${R.need}</h2><p class="muted">Ранг появится после ${R.need} оценённых забегов.</p></div></div>`;
+    else if (R.calib != null) rank = `<div class="rankcard">${emblem(0, 0, 112)}<div><h2>Калибровка: ${R.calib} из ${R.need}</h2><p class="muted">MMR и ранг появятся после ${R.need} учтённых забегов. Сейчас набрано ${num(R.r)} MMR.</p></div></div>`;
     else rank = `<div class="rankcard" style="--tc:${R.color}">${emb(emblem(R.tier, R.div, 128))}
         <div class="rk-main"><span class="rk-lbl">Ранг Балагана</span><h2>${esc(R.name)}${R.div ? ' ' + ['', 'I', 'II', 'III'][R.div] : ''}</h2>
-          <div class="rk-num"><b>${R.r}</b> рейтинга</div>
-          ${R.next ? `<div class="rk-bar"><i style="width:${Math.round(R.prog * 100)}%"></i></div><p class="muted">До ранга «${esc(R.nextName)}» — ${R.next - R.r} очков рейтинга.</p>` : '<p class="muted">Высший ранг режима.</p>'}
-          ${lbLine}<p class="mini-note">Рейтинг: 70% — средняя оценка 10 лучших забегов, 30% — 10 последних. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
+          <div class="rk-num"><b>${num(R.r)}</b> MMR</div>
+          ${R.next ? `<div class="rk-bar"><i style="width:${Math.round(R.prog * 100)}%"></i></div><p class="muted">До ранга «${esc(R.nextName)}» — ${num(R.next - R.r)} MMR.</p>` : '<p class="muted">Высший ранг режима — дальше MMR растёт без предела.</p>'}
+          ${mmrSpark(runs)}
+          ${lbLine}<p class="mini-note">Каждый забег даёт (оценка − 550) / 10 MMR: «Овации» — около +30, провал — до −50. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
 
     const best = done.length ? Math.min(...done.map((r) => r.d)) : 0;
     const avgSc = scored.length ? Math.round(scored.reduce((a, r) => a + r.sc.score, 0) / scored.length) : 0;
@@ -543,7 +554,7 @@
 
     // лучшие забеги
     const top = [...runs].sort((a, b) => (b.sc ? b.sc.score : -1) - (a.sc ? a.sc.score : -1) || b.completed - a.completed || a.d - b.d).slice(0, 6);
-    const bestRuns = `<h2 class="sec-title">Лучшие забеги</h2><div class="runcards">${top.map((r) => `<a class="runcard" href="#/match/${r.id}">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${r.completed ? 'пройден за ' + DC.fmtTime(r.d) : 'не пройден'}${r.df ? ', ' + DC.diffName(r.df) : ''}</span><span>${dateOf(r.t)}</span></div><div class="rc-sc">${gradeChip(r.sc)}${r.sc ? `<small>${r.sc.score}</small>` : ''}</div></a>`).join('')}</div>`;
+    const bestRuns = `<h2 class="sec-title">Лучшие забеги</h2><div class="runcards">${top.map((r) => `<a class="runcard" href="#/match/${r.id}">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${r.completed ? 'пройден за ' + DC.fmtTime(r.d) : 'не пройден'}${r.df ? ', ' + DC.diffName(r.df) : ''}</span><span>${dateOf(r.t)}</span></div><div class="rc-sc">${gradeChip(r.sc)}${r.sc ? `<small>${r.sc.score} · ${mmrTxt(DC.runMmr(r))} MMR</small>` : ''}</div></a>`).join('')}</div>`;
 
     // герои
     const hs = {};
@@ -587,8 +598,8 @@
     }
 
     // все забеги
-    const listRows = (arr) => arr.map((r) => `<tr class="clk" data-href="#/match/${r.id}"><td>${dateOf(r.t)}</td><td><span class="solo">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${partyLbl(r.party)}</span></div></span></td><td class="${r.completed ? 'ok' : 'bad'}">${r.completed ? 'пройден' : r.won ? 'досрочно' : 'не пройден'}</td><td>${DC.fmtTime(r.d)}</td><td>${r.de}</td><td>${num(r.lh)}</td><td>${gradeChip(r.sc)}${r.sc ? ` <small class="muted">${r.sc.score}</small>` : ''}</td></tr>`).join('');
-    const allRuns = `<h2 class="sec-title">Все забеги</h2><div class="scroll"><table class="tbl runs"><thead><tr><th>Дата</th><th>Герой</th><th>Итог</th><th>Время</th><th>Смерти</th><th>Крипы</th><th>Оценка</th></tr></thead><tbody id="runbody">${listRows(runs.slice(0, 25))}</tbody></table></div>${runs.length > 25 ? `<p><button class="btn ghost" id="morebtn">Показать все ${runs.length}</button></p>` : ''}`;
+    const listRows = (arr) => arr.map((r) => `<tr class="clk" data-href="#/match/${r.id}"><td>${dateOf(r.t)}</td><td><span class="solo">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${partyLbl(r.party)}</span></div></span></td><td class="${r.completed ? 'ok' : 'bad'}">${r.completed ? 'пройден' : r.won ? 'досрочно' : 'не пройден'}</td><td>${DC.fmtTime(r.d)}</td><td>${r.de}</td><td>${num(r.lh)}</td><td>${gradeChip(r.sc)}${r.sc ? ` <small class="muted">${r.sc.score}</small>` : ''}</td><td class="${DC.runMmr(r) > 0 ? 'ok' : DC.runMmr(r) < 0 ? 'bad' : ''}">${mmrTxt(DC.runMmr(r))}</td></tr>`).join('');
+    const allRuns = `<h2 class="sec-title">Все забеги</h2><div class="scroll"><table class="tbl runs"><thead><tr><th>Дата</th><th>Герой</th><th>Итог</th><th>Время</th><th>Смерти</th><th>Крипы</th><th>Оценка</th><th>MMR</th></tr></thead><tbody id="runbody">${listRows(runs.slice(0, 25))}</tbody></table></div>${runs.length > 25 ? `<p><button class="btn ghost" id="morebtn">Показать все ${runs.length}</button></p>` : ''}`;
 
     main.innerHTML = `<div class="wrap page">${head}${rank}${ledger}${skills}${bestRuns}${heroesTbl}${items}${matesHtml}${recHtml}${achHtml}${allRuns}
       <p class="note">Данные об играх — OpenDota. Сложность видна только у забегов из базы рекордов, остальным в оценке засчитывается средняя.</p></div>`;
@@ -640,13 +651,13 @@
         <td class="lb-place">${i + 1}</td>
         <td><span class="lb-who">${ava(a)}<b>${esc(nm(a))}</b></span></td>
         <td><span class="lb-rank">${emblem(T.tier, T.div, 34)}<span>${esc(T.name)}${T.div ? ' ' + ['', 'I', 'II', 'III'][T.div] : ''}</span></span></td>
-        <td><b>${R}</b></td><td>${n}</td><td>${c ? DC.fmtTime(bt) : '—'}</td>
+        <td><b>${num(R)}</b></td><td>${n}</td><td>${c ? DC.fmtTime(bt) : '—'}</td>
         <td>${mid ? `<a class="lb-best" href="#/match/${mid}" title="Лучший забег">${heroImg(bh)}<span>${DC.fmtTime(bd)}</span></a>` : '—'}</td></tr>`;
     };
     const head = `<h1 class="me-h1">Таблица лидеров</h1>
-      <p class="lead">Топ-${num(1000)} игроков Балагана безумия по рейтингу ранга. В таблицу попадают игроки с открытой историей матчей и минимум 5 оценёнными забегами.</p>
-      <div class="ledger me-ledger"><div><b>${num(lb.rated || 0)}</b><span>игроков с рейтингом</span></div>
-        <div><b>${lb.cutoff || '—'}</b><span>рейтинг для входа в топ-1000</span></div>
+      <p class="lead">Топ-${num(1000)} игроков сайта по MMR Балагана — у кого больше всех, тот первый. MMR есть у каждого, кто прошёл калибровку (5 забегов) с открытой историей матчей, и у него нет верхнего предела.</p>
+      <div class="ledger me-ledger"><div><b>${num(lb.rated || 0)}</b><span>игроков с MMR</span></div>
+        <div><b>${lb.cutoff ? num(lb.cutoff) : '—'}</b><span>MMR для входа в топ-1000</span></div>
         <div><b>${lb.generatedAt ? dateOf(lb.generatedAt) : '—'}</b><span>обновлено</span></div></div>
       <div class="lb-tools"><input class="inp" id="lbfind" placeholder="Найти игрока в таблице по нику">
         ${me ? (lb.pos.get(me) ? `<a class="btn ghost" href="#/top?find=${me}">Моё место: #${lb.pos.get(me)}</a>` : '<span class="muted">Вас пока нет в топ-1000</span>') : '<a class="btn ghost" href="#/me">Войти в кабинет</a>'}</div>`;
@@ -654,10 +665,10 @@
       main.innerHTML = `<div class="wrap page">${head}<div class="empty"><b>Таблица заполняется</b>Сборщик оценивает забеги всех игроков по мере просмотра матчей. Первые игроки появятся после ближайшего обновления данных.</div></div>`;
       return;
     }
-    const table = (list) => `<div class="scroll"><table class="tbl runs lb"><thead><tr><th>#</th><th>Игрок</th><th>Ранг</th><th>Рейтинг</th><th>Забегов</th><th>Лучшее время</th><th>Лучший забег</th></tr></thead><tbody>${list}</tbody></table></div>`;
+    const table = (list) => `<div class="scroll"><table class="tbl runs lb"><thead><tr><th>#</th><th>Игрок</th><th>Ранг</th><th>MMR</th><th>Забегов</th><th>Лучшее время</th><th>Лучший забег</th></tr></thead><tbody>${list}</tbody></table></div>`;
     const pager = pages > 1 ? `<div class="lb-pages">${Array.from({ length: pages }, (_, i) => `<a class="${i + 1 === page ? 'on' : ''}" href="#/top?page=${i + 1}">${i * per + 1}–${Math.min(rows.length, (i + 1) * per)}</a>`).join('')}</div>` : '';
     main.innerHTML = `<div class="wrap page">${head}<div id="lbbody">${table(rows.slice((page - 1) * per, page * per).map((r, k) => rowHtml(r, (page - 1) * per + k)).join(''))}${pager}</div>
-      <p class="note">Рейтинг в таблице считается по забегам, которые просмотрел сборщик, и обновляется примерно раз в 25 минут — поэтому он может немного отличаться от рейтинга в личном кабинете. Сложность забега в таблице не учитывается.</p></div>`;
+      <p class="note">MMR в таблице считается по забегам, которые просмотрел сборщик, и обновляется примерно раз в 25 минут. Пока сборщик догоняет историю события, у некоторых игроков MMR в таблице может отличаться от MMR в личном кабинете.</p></div>`;
     const bind = () => main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) go(tr.dataset.href); }));
     bind();
     if (find) { const tr = main.querySelector('tr.me'); if (tr) tr.scrollIntoView({ block: 'center' }); }
@@ -671,11 +682,11 @@
   }
 
   function viewRankInfo(main) {
-    const tiers = DC.RANK_TIERS.map((t, i) => `<div class="tierrow">${emblem(i, i + 1 < DC.RANK_TIERS.length ? 2 : 0, 56)}<div><b>${esc(t.n)}</b><span>${i + 1 < DC.RANK_TIERS.length ? `рейтинг ${t.r}–${DC.RANK_TIERS[i + 1].r - 1}` : `рейтинг ${t.r} и выше`}</span></div></div>`).join('');
+    const tiers = DC.RANK_TIERS.map((t, i) => `<div class="tierrow">${emblem(i, i + 1 < DC.RANK_TIERS.length ? 2 : 0, 56)}<div><b>${esc(t.n)}</b><span>${i + 1 < DC.RANK_TIERS.length ? `${num(t.r)}–${num(DC.RANK_TIERS[i + 1].r - 1)} MMR` : `от ${num(t.r)} MMR, без предела`}</span></div></div>`).join('');
     const grades = DC.GRADES.map((g, i) => `<div class="gradeinfo">${gradeChip({ score: g.s, grade: g })}<span>${i ? `${g.s}–${DC.GRADES[i - 1].s - 1}` : `${g.s}–1000`}</span></div>`).join('');
     main.innerHTML = `<div class="wrap page rankinfo"><a class="back" href="#/me">‹ В кабинет</a>
       <h1 class="me-h1">Как считается ранг Балагана</h1>
-      <p class="lead">Каждый забег получает оценку от 0 до 1000. Ранг зависит от того, как вы играете на своих героях, как быстро проходите карнавал и насколько чисто это делаете.</p>
+      <p class="lead">Каждый забег получает оценку от 0 до 1000, а оценка меняет ваш MMR Балагана. Ранг зависит от MMR: от того, как вы играете на своих героях, как быстро проходите карнавал и насколько чисто это делаете.</p>
       <h2 class="sec-title">Оценка забега</h2>
       <div class="formula">
         <div><b>55% — вклад</b><p>Ваши показатели сравниваются со средними по <em>тому же герою</em> во всех пройденных забегах: крипы в минуту (28%), смерти за 10 минут (28%, чем меньше — тем лучше), золото в минуту (18%), лечение в минуту (16%) и опыт в минуту (10%). Лечение весит столько, насколько герой лекарь: у Dazzle оно важно, у Sniper почти не учитывается.</p></div>
@@ -683,8 +694,8 @@
         <div><b>15% — шоу</b><p>Половина — за забег без единой смерти, половина — за сложность: от Клоуна до Короля кукол и выше. Если сложность неизвестна, засчитывается средняя.</p></div>
       </div>
       <h2 class="sec-title">Оценки</h2><div class="grades">${grades}</div>
-      <h2 class="sec-title">Рейтинг и ранги</h2>
-      <p>Рейтинг = 70% средней оценки 10 лучших забегов + 30% средней оценки 10 последних. Так ранг отражает и ваш потолок, и текущую форму. Для ранга нужно минимум 5 оценённых забегов. Внутри ранга три ступени — I, II и III.</p>
+      <h2 class="sec-title">MMR и ранги</h2>
+      <p>Все начинают с ${num(DC.MMR_START)} MMR. Каждый забег меняет MMR на (оценка − ${DC.MMR_BASE}) / 10: «Овации» дают около +30, средний забег — около нуля, провал — от −15 до −50. Верхнего предела нет — чем больше сильных забегов, тем выше MMR. Забеги короче 5 минут (вылеты и перезапуски) не считаются. Первые ${DC.MMR_CALIB} забегов — калибровка, после неё открывается ранг. Внутри каждого ранга три ступени — I, II и III. В <a href="#/top">таблице лидеров</a> — 1000 игроков с самым высоким MMR.</p>
       <div class="tiers">${tiers}</div></div>`;
   }
 

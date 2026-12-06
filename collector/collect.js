@@ -22,7 +22,7 @@ const SEED_SEQ = 7656120194; // seq матча 9120044737 (5 дек 2026) — о
 const HERO_OUT = path.join(ROOT, 'site', 'data', 'hero_stats.json');
 const LB_OUT = path.join(ROOT, 'site', 'data', 'leaderboard.json');
 const LB_TOP = 1000;          // сколько игроков в таблице лидеров
-const LB_KEEP_MIN = 720;      // игроков с лучшей оценкой ниже порога не храним — им не попасть в топ
+const LB_BEST_FROM = 2400;    // лучший забег запоминаем у игроков от этого MMR (остальным в топ пока далеко)
 const readSiteData = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, 'site', 'data', f), 'utf8'));
 const HEROES = readSiteData('heroes.json');
 const ITEMS = readSiteData('items.json');
@@ -54,6 +54,9 @@ function loadConfig() {
   return cfg;
 }
 
+const zlib = require('zlib');
+function readGz(f, def) { try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(f)).toString('utf8')); } catch { return def; } }
+function writeGz(f, v) { const t = f + '.tmp'; fs.writeFileSync(t, zlib.gzipSync(JSON.stringify(v), { level: 6 })); fs.renameSync(t, f); }
 function readJSON(file, def) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return def; }
 }
@@ -81,8 +84,9 @@ class Store {
     s.heroWins = s.heroWins || {};
     s.seen = s.seen || [];           // последние id ивентовых матчей, чтобы не считать дважды
     this.seen = new Set(s.seen);
-    this.lbFile = path.join(DATA, 'lb.json');
-    this.lb = readJSON(this.lbFile, { p: {}, av: {} });   // таблица лидеров: игрок → его оценки
+    try { fs.unlinkSync(path.join(DATA, 'lb.json')); } catch { /* старой таблицы уже нет */ }
+    this.lbFile = path.join(DATA, 'mmr.json.gz');
+    this.lb = readGz(this.lbFile, { p: {}, av: {} });   // MMR Балагана: игрок → [сумма изменений, забегов, пройдено, лучшее время, лучший забег]
     this.lbSavedAt = Date.now();
     this.matches = this.matches.filter(DC.isRecordRunCompact);
     this.ids = new Set(this.matches.map((m) => m.id));
@@ -175,57 +179,45 @@ class Store {
     return this._hs;
   }
   /**
-   * Таблица лидеров: оцениваем забег каждого игрока с открытым профилем по правилам ранга.
-   * Храним только тех, у кого есть шанс попасть в топ-1000 (лучшая оценка не ниже порога).
-   * Запись игрока: [забегов, пройдено, лучшее время, лучшие 10 оценок, последние 10 (мин, оценка)…, лучший забег [id, герой, время, оценка]].
+   * MMR Балагана: каждый забег игрока с открытым профилем меняет его MMR на (оценка − 550) / 10.
+   * Сумма не зависит от порядка забегов, поэтому неважно, в каком порядке сборщик видит матчи.
    */
   lbAdd(raw, done) {
+    const dur = raw.duration | 0;
+    if (dur < DC.MMR_MIN_DUR) return;
     const HS = this.rankHS();
-    const L = this.lb.p, keep = this.lb.keep || LB_KEEP_MIN;
+    const L = this.lb.p;
     const party = raw.players.filter((p) => p.hero_id).length;
-    const tm = Math.max(0, Math.round(((raw.start_time | 0) - DC.MODE_START) / 60));
     for (const p of raw.players) {
       const a = p.account_id;
       if (!a || a === 4294967295 || !p.hero_id) continue;
-      const sc = DC.scoreRun({ h: p.hero_id, d: raw.duration | 0, completed: done, party, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing, de: p.deaths }, HS);
+      const sc = DC.scoreRun({ h: p.hero_id, d: dur, completed: done, party, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing, de: p.deaths }, HS);
       if (!sc) continue;
-      let e = L[a];
-      if (!e) { if (sc.score < keep) continue; e = L[a] = [0, 0, 0, [], [], null]; }
-      e[0]++;
-      if (done) { e[1]++; if (!e[2] || raw.duration < e[2]) e[2] = raw.duration | 0; }
-      const best = e[3];
-      best.push(sc.score); best.sort((x, y) => y - x); if (best.length > 10) best.length = 10;
-      const last = e[4];
-      let i = last.length;
-      while (i >= 2 && last[i - 2] > tm) i -= 2;
-      last.splice(i, 0, tm, sc.score);
-      if (last.length > 20) last.splice(0, last.length - 20);
-      if (!e[5] || sc.score > e[5][3]) e[5] = [Number(raw.match_id), p.hero_id, raw.duration | 0, sc.score];
+      const e = L[a] || (L[a] = [0, 0, 0, 0]);
+      e[0] += DC.mmrDelta(sc.score);
+      e[1]++;
+      if (done) { e[2]++; if (!e[3] || dur < e[3]) e[3] = dur; }
+      if (DC.MMR_START + e[0] >= LB_BEST_FROM && (!e[4] || sc.score > e[4][3])) e[4] = [Number(raw.match_id), p.hero_id, dur, sc.score];
     }
   }
-  /** Пересчитать таблицу лидеров, убрать безнадёжных и записать топ-1000 для сайта. */
+  /** Таблица лидеров: топ-1000 по MMR среди игроков, прошедших калибровку (5+ забегов). */
   saveLeaderboard() {
     const L = this.lb.p, rows = [];
     for (const [a, e] of Object.entries(L)) {
-      if (e[0] < 5) continue;
-      const avg = (arr) => arr.reduce((x, y) => x + y, 0) / arr.length;
-      const recent = []; for (let i = e[4].length - 1; i >= 1 && recent.length < 10; i -= 2) recent.push(e[4][i]);
-      rows.push([Number(a), Math.round(0.7 * avg(e[3]) + 0.3 * avg(recent)), e[0], e[1], e[2], ...(e[5] || [0, 0, 0, 0])]);
+      if (e[1] < DC.MMR_CALIB) continue;
+      rows.push([Number(a), Math.max(0, DC.MMR_START + e[0]), e[1], e[2], e[3], ...(e[4] || [0, 0, 0, 0])]);
     }
-    rows.sort((x, y) => y[1] - x[1] || y[7] - x[7]);
-    const cutoff = rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0;
-    this.lb.keep = Math.max(LB_KEEP_MIN, cutoff ? cutoff - 60 : 0);
-    for (const [a, e] of Object.entries(L)) if (!e[3].length || e[3][0] < this.lb.keep) delete L[a];
+    rows.sort((x, y) => y[1] - x[1] || y[2] - x[2]);
     const top = rows.slice(0, LB_TOP);
     const names = {}, av = {};
     for (const r of top) { if (this.names[r[0]]) names[r[0]] = this.names[r[0]]; if (this.lb.av[r[0]]) av[r[0]] = this.lb.av[r[0]]; }
-    writeJSON(this.lbFile, this.lb);
-    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff, rows: top, names, av });
+    writeGz(this.lbFile, this.lb);
+    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff: rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0, rows: top, names, av });
     this.lbSavedAt = Date.now();
   }
   save(cfg, final) {
     this.saveHeroStats();
-    if (final || Date.now() - this.lbSavedAt > 180_000) this.saveLeaderboard();
+    if (final || Date.now() - this.lbSavedAt > 300_000) this.saveLeaderboard();
     this.matches = DC.prune(this.matches, cfg.top);
     this.ids = new Set(this.matches.map((m) => m.id));
     this.state.seen = [...this.seen].slice(-50000);

@@ -284,16 +284,21 @@
     { k: 'hlm', t: 'Лечение', u: 'хила в минуту', w: 0.16, dir: 1 },
     { k: 'dpm', t: 'Выживание', u: 'смертей за 10 минут', w: 0.28, dir: -1 },
   ];
+  // Ранги по MMR Балагана. Верхнего предела у MMR нет: «Хозяин балагана» — от 4500 и сколько наберёшь.
   const RANK_TIERS = [
     { r: 0, n: 'Зритель', c: '#8b95a3' },
-    { r: 450, n: 'Билетёр', c: '#a9845c' },
-    { r: 540, n: 'Жонглёр', c: '#5aa08c' },
-    { r: 610, n: 'Акробат', c: '#5b97c9' },
-    { r: 670, n: 'Фокусник', c: '#9476d4' },
-    { r: 730, n: 'Укротитель', c: '#d0714f' },
-    { r: 790, n: 'Шпрехшталмейстер', c: '#c9a556' },
-    { r: 850, n: 'Хозяин балагана', c: '#f0dc9a' },
+    { r: 1500, n: 'Билетёр', c: '#a9845c' },
+    { r: 2000, n: 'Жонглёр', c: '#5aa08c' },
+    { r: 2400, n: 'Акробат', c: '#5b97c9' },
+    { r: 2800, n: 'Фокусник', c: '#9476d4' },
+    { r: 3250, n: 'Укротитель', c: '#d0714f' },
+    { r: 3800, n: 'Шпрехшталмейстер', c: '#c9a556' },
+    { r: 4500, n: 'Хозяин балагана', c: '#f0dc9a' },
   ];
+  // MMR Балагана: все начинают с 2000, каждый забег даёт (оценка − 550) / 10 очков.
+  // «Овации» (850+) — около +30, средний забег — около 0, провал — от −15 до −50. Порядок забегов не важен.
+  const MMR_START = 2000, MMR_BASE = 550, MMR_CALIB = 5, MMR_MIN_DUR = 300;
+  const mmrDelta = (score) => Math.round((score - MMR_BASE) / 10);
   const GRADES = [
     { s: 850, n: 'Овации', k: 's' },
     { s: 720, n: 'Браво', k: 'a' },
@@ -379,14 +384,15 @@
     }
     return { score, perf, speed, parts, grade: gradeOf(score) };
   }
-  /** Рейтинг игрока: 70% — среднее 10 лучших оценок, 30% — среднее 10 последних. Нужно 5+ оценённых забегов. */
+  /** Изменение MMR за забег (забеги короче 5 минут — вылеты и перезапуски — не считаются). */
+  function runMmr(r) { return r.sc && r.d >= MMR_MIN_DUR ? mmrDelta(r.sc.score) : null; }
+  /** MMR игрока по всем его забегам. До 5 учтённых забегов — калибровка. */
   function rating(runs) {
-    const sc = runs.filter((r) => r.sc).sort((a, b) => b.t - a.t);
-    if (sc.length < 5) return { calib: sc.length, need: 5 };
-    const avg = (a) => a.reduce((s, x) => s + x.sc.score, 0) / a.length;
-    const best = [...sc].sort((a, b) => b.sc.score - a.sc.score).slice(0, 10);
-    const R = Math.round(0.7 * avg(best) + 0.3 * avg(sc.slice(0, 10)));
-    return { r: R, n: sc.length, best: avg(best), recent: avg(sc.slice(0, 10)), ...tierOf(R) };
+    let sum = 0, n = 0;
+    for (const r of runs) { const d = runMmr(r); if (d != null) { sum += d; n++; } }
+    if (n < MMR_CALIB) return { calib: n, need: MMR_CALIB, r: MMR_START + sum };
+    const R = Math.max(0, MMR_START + sum);
+    return { r: R, n, ...tierOf(R) };
   }
   function tierOf(R) {
     let i = 0;
@@ -396,7 +402,7 @@
     if (next) {
       const span = next.r - t.r;
       div = Math.min(3, 1 + Math.floor(((R - t.r) / span) * 3));
-      prog = (R - t.r) / span;
+      prog = Math.max(0, Math.min(1, (R - t.r) / span));
     }
     return { tier: i, name: t.n, color: t.c, div, prog, next: next ? next.r : null, nextName: next ? next.n : null };
   }
@@ -413,7 +419,7 @@
     return Math.round(v).toLocaleString('ru-RU');
   }
 
-  const api = { RANK_METRICS, RANK_TIERS, GRADES, DUR_STEP, DUR_BINS, runMetrics, scoreRun, rating, tierOf, gradeOf, speedPct, DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
+  const api = { MMR_START, MMR_BASE, MMR_CALIB, MMR_MIN_DUR, mmrDelta, runMmr, RANK_METRICS, RANK_TIERS, GRADES, DUR_STEP, DUR_BINS, runMetrics, scoreRun, rating, tierOf, gradeOf, speedPct, DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
     normalize, parsedStats, attachParsed, keyAbility, isEventMatch, isCompleted, isCompletedCompact, qualifies,
     entriesFor, top, rankOf, prune, fmtTime, fmtValue };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

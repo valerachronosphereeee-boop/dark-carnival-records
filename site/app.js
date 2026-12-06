@@ -659,6 +659,7 @@
       <div class="ledger me-ledger"><div><b>${num(lb.rated || 0)}</b><span>игроков с MMR</span></div>
         <div><b>${lb.cutoff ? num(lb.cutoff) : '—'}</b><span>MMR для входа в топ-1000</span></div>
         <div><b>${lb.generatedAt ? dateOf(lb.generatedAt) : '—'}</b><span>обновлено</span></div></div>
+      ${lb.redo > 0 ? `<p class="mini-note">Сайт пересчитывает MMR по уже собранной истории события — осталось около ${Math.max(1, Math.round(lb.redo * 100))}%. Пока пересчёт идёт, MMR и места в таблице будут расти и меняться.</p>` : ''}
       <div class="lb-tools"><input class="inp" id="lbfind" placeholder="Найти игрока в таблице по нику">
         ${me ? (lb.pos.get(me) ? `<a class="btn ghost" href="#/top?find=${me}">Моё место: #${lb.pos.get(me)}</a>` : '<span class="muted">Вас пока нет в топ-1000</span>') : '<a class="btn ghost" href="#/me">Войти в кабинет</a>'}</div>`;
     if (!rows.length) {

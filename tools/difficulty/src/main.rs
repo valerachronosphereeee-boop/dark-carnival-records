@@ -1,4 +1,4 @@
-// Читает сложность (m_nCustomGameDifficulty) из начала записи Dota 2 (.dem или его начала).
+// Читает сложность (m_nCustomGameDifficulty) из начала записи Dota 2: .dem или начало архива Zstandard.
 use source2_demo::prelude::*;
 use std::io::Read;
 
@@ -29,6 +29,17 @@ fn put_varint(v: &mut Vec<u8>, mut x: u64) { loop { let b = (x & 0x7f) as u8; x 
 fn main() {
     let mut b = Vec::new();
     std::io::stdin().read_to_end(&mut b).unwrap();
+    // записи на серверах Valve сжаты Zstandard (хотя называются .dem.bz2); начало архива распаковываем до обрыва
+    if b.len() > 4 && b[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let mut out = Vec::new();
+        if let Ok(mut dec) = zstd::stream::read::Decoder::new(&b[..]) {
+            let mut chunk = vec![0u8; 1 << 16];
+            loop {
+                match dec.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => out.extend_from_slice(&chunk[..n]) }
+            }
+        }
+        b = out;
+    }
     if b.len() < 16 || &b[..8] != b"PBDEMS2\0" { println!("-1"); return; }
     // обрезаем по последнему целому кадру и дописываем Stop + FileInfo, чтобы парсер принял неполный файл
     let mut i = 16; let mut end = 16;

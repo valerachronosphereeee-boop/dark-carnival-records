@@ -11,7 +11,7 @@ jobs:
       - name: Запрос к серверу записей Valve
         run: |
           U=http://replay443.valve.net/570/9120044737_494487765.dem.bz2
-          curl -sv -o /tmp/r.bz2 -r 0-1500000 --max-time 40 -w "code=%{http_code} size=%{size_download}\n" "$U" 2>&1 | tail -25 || true
-          ls -la /tmp/r.bz2 || true
-          python3 -c "import bz2,sys;d=bz2.BZ2Decompressor();print(len(d.decompress(open('/tmp/r.bz2','rb').read())))" || true
-          curl -s -o /dev/null -w "https code=%{http_code}\n" --max-time 30 "https://replay443.valve.net/570/9120044737_494487765.dem.bz2" || true
+          curl -s -o /tmp/r.bz2 -r 0-1500000 --max-time 40 "$U"
+          head -c 64 /tmp/r.bz2 | xxd
+          file /tmp/r.bz2
+          curl -sI --max-time 30 "$U" | head -20

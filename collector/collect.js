@@ -149,6 +149,7 @@ class Store {
         checked: s.checked, event: s.event, wins: s.wins, losses: s.losses,
         odTotal: s.odTotal || 0, odWins: s.odWins || 0, odFast: s.odFast || 0, odAt: s.odAt || 0,
         parsedCount: s.parsedCount || 0,
+        diffCount: this.matches.filter((m) => m.df >= 1).length,
         heroGames: s.heroGames, heroWins: s.heroWins,
         lastMatchTime: s.lastMatchTime || 0,
         scanning: !!cfg.steamApiKey,
@@ -482,6 +483,59 @@ async function parsePass(cfg, store) {
   return got;
 }
 
+// ---------------- сложность забега ----------------
+// Сложность (Клоун, Остряк, Шут…) есть только в записи матча. Достаточно начала файла:
+// качаем первые ~1,5 МБ архива с серверов Valve, распаковываем и читаем поле m_nCustomGameDifficulty
+// маленькой программой tools/difficulty (Rust). Адрес записи (кластер и соль) даёт OpenDota у разобранных матчей.
+const { execFile } = require('child_process');
+const DIFF_TOOL = path.join(ROOT, 'tools', 'difficulty', 'target', 'release', 'dcdiff');
+const BZ_PREFIX = 'import bz2,sys\nd=bz2.BZ2Decompressor()\ntry:\n  sys.stdout.buffer.write(d.decompress(sys.stdin.buffer.read()))\nexcept Exception:\n  pass\n';
+
+function readDifficulty(m) {
+  const url = `http://replay${m.rs[0]}.valve.net/570/${m.id}_${m.rs[1]}.dem.bz2`;
+  const sh = 'set -o pipefail; code=$(curl -s -o /tmp/dc_$3.bz2 -w "%{http_code}" -r 0-1500000 --max-time 40 "$1"); ' +
+    'if [ "$code" = 404 ]; then echo gone; exit 0; fi; ' +
+    'if [ "$code" != 200 ] && [ "$code" != 206 ]; then echo "http$code"; exit 0; fi; ' +
+    'python3 -c "$2" < /tmp/dc_$3.bz2 | "$4"; rm -f /tmp/dc_$3.bz2';
+  return new Promise((resolve) => {
+    execFile('bash', ['-c', sh, '_', url, BZ_PREFIX, String(m.id), DIFF_TOOL], { timeout: 90_000, maxBuffer: 1 << 20 }, (err, out) => {
+      const t = String(out || '').trim().split('\n').pop();
+      if (t === 'gone') return resolve({ gone: true });
+      const v = Number(t);
+      resolve(Number.isInteger(v) && v >= 1 ? { v } : { fail: err ? err.message : t || 'нет ответа' });
+    });
+  });
+}
+
+async function difficultyPass(cfg, store, deadline) {
+  if (!fs.existsSync(DIFF_TOOL)) return 0;
+  const s = store.state;
+  const D = (s.diff = s.diff || { saltTried: {}, fails: {} });
+  // 1) адрес записи для уже разобранных матчей, где его ещё нет (повторный запрос к OpenDota бесплатный)
+  const needSalt = store.matches.filter((m) => m.df === undefined && !m.rs && (m.px === 0 || m.px === 1) && !D.saltTried[m.id]).slice(0, 80);
+  let salted = 0;
+  for (const m of needSalt) {
+    if (Date.now() > deadline) break;
+    D.saltTried[m.id] = 1;
+    const raw = await getJSON(`${OPENDOTA}/matches/${m.id}`, null, 2).catch(() => null);
+    if (raw && DC.setReplay(m, raw)) salted++;
+  }
+  // 2) прочитать сложность: сначала самые быстрые забеги
+  const todo = store.matches.filter((m) => m.df === undefined && m.rs).sort((a, b) => a.d - b.d);
+  let got = 0, gone = 0;
+  for (const m of todo) {
+    if (Date.now() > deadline - 30_000) break;
+    const r = await readDifficulty(m);
+    if (r.v) { m.df = r.v; got++; }
+    else if (r.gone) { m.df = -2; gone++; }
+    else if ((D.fails[m.id] = (D.fails[m.id] || 0) + 1) >= 3) { m.df = -1; log(`сложность ${m.id}: не читается (${r.fail})`); }
+    if ((got + gone) % 25 === 0 && got) store.save(cfg);
+  }
+  const known = store.matches.filter((m) => m.df >= 1).length;
+  if (got || gone || salted) log(`сложность: +${got} (записей удалено Valve: ${gone}, новых адресов: ${salted}), всего известно ${known} из ${store.matches.length}`);
+  return got;
+}
+
 /** Подтянуть ники игроков через Steam. */
 async function resolveNames(cfg, store) {
   const need = new Set();
@@ -542,6 +596,7 @@ async function runOnce(cfg, store, minutes) {
   const side = (async () => {
     try { a += await opendotaPass(cfg, store); } catch (e) { log('OpenDota: ошибка —', e.message); }
     try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
+    try { await difficultyPass(cfg, store, deadline); } catch (e) { log('сложность: ошибка —', e.message); }
   })();
   const main = (async () => {
     const until = Math.max(deadline, Date.now() + minutes * 60_000);

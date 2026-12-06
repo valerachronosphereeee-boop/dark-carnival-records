@@ -292,3 +292,5 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 /* кнопка действия */
 .btn, .find-add { border: 1px solid var(--brass-lo); background: var(--steel-700); color: var(--brass-hi); border-radius: var(--r-sm); padding: 8px 14px; cursor: pointer; font-weight: 600; }
 .btn:hover, .find-add:hover { background: #2f3946; }
+
+.dft { color: var(--brass-hi); font-weight: 600; }

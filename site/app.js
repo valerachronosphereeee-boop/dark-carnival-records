@@ -121,17 +121,20 @@
   }
 
   // ================= РЕКОРДЫ =================
-  const recState = { party: 0, hero: 0, player: '' };
+  const recState = { party: 0, hero: 0, player: '', df: 0 };
+  const dfTag = (m) => (m.df >= 1 ? DC.diffName(m.df) : '');
 
   function viewRecords(main, catId, q) {
     const cat = DC.CAT_BY_ID[catId] || DC.CATEGORIES[0];
     recState.party = Number(q.get('party')) || 0;
     recState.hero = Number(q.get('hero')) || 0;
     recState.player = q.get('player') || '';
+    recState.df = Number(q.get('df')) || 0;
     const m = DATA.meta || {};
     const ros = roster();
     // составы, которые реально встречаются (в Балагане почти всегда играют вчетвером)
     const sizes = [...new Set(DATA.matches.map((x) => x.p.length))].sort();
+    const dfHave = new Set(DATA.matches.map((x) => DC.diffBucket(x.df)).filter(Boolean));
     const strip = ros.length ? Array.from({ length: 50 }, (_, i) => ros[(i * 7) % ros.length]) : [];
     const total = Math.max(m.odTotal || 0, m.event || 0);
     const done = m.odTotal >= (m.event || 0) ? m.odWins || 0 : m.wins || 0;
@@ -164,7 +167,7 @@
       <div class="wrap records">
         <aside class="rail" aria-label="Категории рекордов">
           ${[['team', 'Команда'], ['player', 'Игрок']].map(([g, t]) => `<h2>${t}</h2>` + DC.CATEGORIES.filter((c) => c.group === g).map((c) => {
-            const best = DC.top(c, DATA.matches, {}, DATA.names, 1)[0];
+            const best = DC.top(c, DATA.matches, { df: recState.df }, DATA.names, 1)[0];
             return `<button class="cat ${c.id === cat.id ? 'on' : ''}" data-cat="${c.id}" aria-current="${c.id === cat.id}">${icon(c.icon)}<span>${esc(c.title)}</span><span class="cv">${best ? DC.fmtValue(c, best.v) : '—'}</span></button>`;
           }).join('')).join('')}
         </aside>
@@ -173,6 +176,8 @@
           <div class="filters">
             ${sizes.length > 1 ? `<div class="fgroup"><span class="flabel">Состав</span>
               <div class="seg" id="party">${['Все', 'Соло', 'Дуо', 'Трио', 'Вчетвером'].map((t, i) => (i && !sizes.includes(i) ? '' : `<button data-v="${i}" class="${i === recState.party ? 'on' : ''}">${t}</button>`)).join('')}</div></div>` : ''}
+            <div class="fgroup"><span class="flabel">Сложность</span>
+              ${dfHave.size ? `<div class="seg" id="dfseg"><button data-v="0" class="${recState.df ? '' : 'on'}">Все</button>${DC.DIFFS.filter(([v]) => dfHave.has(v) || v === recState.df).map(([v, n]) => `<button data-v="${v}" class="${v === recState.df ? 'on' : ''}">${n}</button>`).join('')}</div>` : '<span class="muted" style="font-size:14px">определяется по записям матчей</span>'}</div>
             <div class="fgroup"><span class="flabel">Герой</span>
               <div class="hsel" id="hsel"><button class="hsel-btn" type="button" id="hselbtn" aria-haspopup="true">${recState.hero ? heroImg(recState.hero) + esc(heroName(recState.hero)) : 'Все герои'}<span class="chev">▾</span></button>
                 <div class="hsel-pop" id="hselpop" hidden><div class="hsel-grid"><button class="all" data-h="0">Все герои</button>${ros.map((h) => `<button data-h="${h}" class="${h === recState.hero ? 'on' : ''}">${heroImg(h)}${esc(heroName(h))}</button>`).join('')}</div></div></div></div>
@@ -185,6 +190,7 @@
 
     main.querySelector('.rail').onclick = (e) => { const b = e.target.closest('[data-cat]'); if (b) go(recHash(b.dataset.cat)); };
     if ($('#party')) $('#party').onclick = (e) => { const b = e.target.closest('button'); if (b) { recState.party = Number(b.dataset.v); go(recHash(cat.id)); } };
+    if ($('#dfseg')) $('#dfseg').onclick = (e) => { const b = e.target.closest('button'); if (b) { recState.df = Number(b.dataset.v); go(recHash(cat.id)); } };
     $('#hselbtn').onclick = (e) => { e.stopPropagation(); $('#hselpop').hidden = !$('#hselpop').hidden; };
     $('#hselpop').onclick = (e) => { const b = e.target.closest('[data-h]'); if (b) { recState.hero = Number(b.dataset.h); go(recHash(cat.id)); } };
     let t;
@@ -194,6 +200,7 @@
     const q = new URLSearchParams();
     if (recState.party) q.set('party', recState.party);
     if (recState.hero) q.set('hero', recState.hero);
+    if (recState.df) q.set('df', recState.df);
     if (recState.player) q.set('player', recState.player);
     const s = q.toString();
     return `#/r/${catId}${s ? '?' + s : ''}`;
@@ -212,12 +219,17 @@
       const pc = (DATA.meta && DATA.meta.parsedCount) || 0;
       note = `<p class="note">Эта статистика есть только в записи матча. Разобрано записей: ${num(pc)} — сборщик разбирает их по очереди, начиная с самых сильных забегов, поэтому топ дополняется со временем.</p>`;
     }
+    if (recState.df) {
+      const dc = (DATA.meta && DATA.meta.diffCount) || 0;
+      note += `<p class="note">Сложность видна только в записи матча. Она известна для ${num(dc)} из ${num(DATA.matches.length)} забегов в базе — сборщик проверяет записи по очереди, начиная с самых быстрых, поэтому топ по сложностям дополняется со временем.</p>`;
+    }
     if (!list.length) {
       body.innerHTML = `<div class="empty"><b>${cat.parsed ? 'Записи ещё разбираются' : 'Пока пусто'}</b>${DATA.matches.length ? (cat.parsed ? 'Первые результаты появятся здесь в течение часа после запуска сборщика.' : 'Под эти фильтры нет ни одного пройденного забега. Сбросьте состав или героя.') : 'Сборщик ещё не нашёл пройденных забегов.'}</div>${note}`;
       return;
     }
     const e1 = list[0];
-    const sub1 = team ? `${partyLbl(e1.m.p.length)}, смертей: ${deaths(e1.m)}, ${dateOf(e1.m.t)}` : `за ${DC.fmtTime(e1.m.d)}, ${dateOf(e1.m.t)}`;
+    const dfs = (m) => (dfTag(m) ? dfTag(m) + ', ' : '');
+    const sub1 = dfs(e1.m) + (team ? `${partyLbl(e1.m.p.length)}, смертей: ${deaths(e1.m)}, ${dateOf(e1.m.t)}` : `за ${DC.fmtTime(e1.m.d)}, ${dateOf(e1.m.t)}`);
     let html = `<a class="plaque" href="#/match/${e1.m.id}" style="text-decoration:none;color:inherit">
         <div class="pv">${DC.fmtValue(cat, e1.v)}<small>первое место</small></div>
         <div>${team ? party(e1.m) : solo(e1)}<div class="muted" style="margin-top:8px;font-size:14px">${esc(sub1)}</div></div>
@@ -225,7 +237,7 @@
     if (list.length > 1) {
       html += `<div class="rows">${list.slice(1).map((e, i) => {
         const r = i + 2;
-        const when = team ? `${partyLbl(e.m.p.length)}, смертей: ${deaths(e.m)}<br>${dateOf(e.m.t)}` : `забег ${DC.fmtTime(e.m.d)}<br>${dateOf(e.m.t)}`;
+        const when = (dfTag(e.m) ? `<span class="dft">${dfTag(e.m)}</span><br>` : '') + (team ? `${partyLbl(e.m.p.length)}, смертей: ${deaths(e.m)}<br>${dateOf(e.m.t)}` : `забег ${DC.fmtTime(e.m.d)}<br>${dateOf(e.m.t)}`);
         return `<a class="row r${r}" href="#/match/${e.m.id}" style="text-decoration:none;color:inherit"><div class="rk">${r}</div><div class="v">${DC.fmtValue(cat, e.v)}</div>${team ? party(e.m) : solo(e)}<div class="when">${when}</div><div class="chev">›</div></a>`;
       }).join('')}</div>`;
     }
@@ -287,6 +299,7 @@
         <span class="fact ${won ? 'win' : 'lose'}"><b>${resTxt}</b></span>
         <span class="fact">время <b>${DC.fmtTime(m.d)}</b></span>
         <span class="fact"><b>${partyLbl(m.p.length)}</b></span>
+        ${dfTag(m) ? `<span class="fact">сложность <b>${dfTag(m)}</b></span>` : ''}
         <span class="fact">${dateOf(m.t)}</span></div>
       <div class="ext"><a href="https://www.opendota.com/matches/${m.id}" target="_blank" rel="noopener">OpenDota</a><a href="https://stratz.com/matches/${m.id}" target="_blank" rel="noopener">STRATZ</a><a href="https://www.dotabuff.com/matches/${m.id}" target="_blank" rel="noopener">Dotabuff</a></div>
       ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}

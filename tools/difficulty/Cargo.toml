@@ -1,0 +1,12 @@
+[package]
+name = "dcdiff"
+version = "0.1.0"
+edition = "2021"
+description = "Читает сложность забега Балагана безумия из начала записи матча Dota 2"
+
+[dependencies]
+anyhow = "1"
+source2-demo = { version = "0.6.1", features = ["dota"] }
+
+[profile.release]
+opt-level = 3

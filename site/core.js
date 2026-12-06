@@ -69,6 +69,20 @@
     ]);
   }
 
+  /** Запомнить адрес записи матча на серверах Valve (кластер и соль) — по нему читается сложность. */
+  function setReplay(m, raw) {
+    if (raw && raw.cluster && raw.replay_salt) { m.rs = [num(raw.cluster), num(raw.replay_salt)]; return true; }
+    return false;
+  }
+
+  /** Сложности Балагана: значение m_nCustomGameDifficulty из записи матча. */
+  const DIFFS = [[1, 'Клоун'], [2, 'Остряк'], [3, 'Шут'], [4, 'Арлекин'], [5, 'Король кукол'], [6, 'Безумие']];
+  const diffBucket = (v) => (v >= 6 ? 6 : v >= 1 ? v : 0);
+  function diffName(v) {
+    if (!(v >= 1)) return '';
+    return v >= 6 ? (v === 6 ? 'Безумие' : `Безумие ${v - 5}`) : DIFFS[v - 1][1];
+  }
+
   /** Приклеить разобранную статистику (и порядок покупок) к компактному матчу. */
   function attachParsed(m, raw, heroShort) {
     const x = parsedStats(raw, heroShort);
@@ -89,6 +103,7 @@
       if (rp && (!p.ab || !p.ab.length) && Array.isArray(rp.ability_upgrades_arr)) p.ab = rp.ability_upgrades_arr.map(num);
     }
     m.px = ok === m.p.length ? 1 : 0;   // 1 — разобраны все игроки, 0 — частично
+    setReplay(m, raw);
     return true;
   }
 
@@ -199,6 +214,7 @@
     const matchPlayer = (p) => !q || String(p.a || '') === q || nameOf(p).includes(q);
     const list = entriesFor(cat, matches).filter((e) => {
       if (f.party && e.m.p.length !== f.party) return false;
+      if (f.df && diffBucket(e.m.df) !== f.df) return false;
       if (cat.group === 'team') {
         if (f.hero && !e.m.p.some((p) => p.h === f.hero)) return false;
         if (q && !e.m.p.some(matchPlayer)) return false;
@@ -236,9 +252,12 @@
       for (const e of entriesFor(cat, matches)) {
         const size = e.m.p.length;
         const heroes = cat.group === 'team' ? [...new Set(e.m.p.map((p) => p.h))] : [e.p.h];
+        const d = diffBucket(e.m.df);
         for (const party of [0, size]) {
-          push(party + ':0', e);
-          for (const h of heroes) push(party + ':' + h, e);
+          for (const dk of d ? ['', 'd' + d] : ['']) {
+            push(dk + party + ':0', e);
+            for (const h of heroes) push(dk + party + ':' + h, e);
+          }
         }
       }
       const c = cmp(cat);
@@ -262,7 +281,7 @@
     return Math.round(v).toLocaleString('ru-RU');
   }
 
-  const api = { TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
+  const api = { DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
     normalize, parsedStats, attachParsed, keyAbility, isEventMatch, isCompleted, isCompletedCompact, qualifies,
     entriesFor, top, rankOf, prune, fmtTime, fmtValue };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

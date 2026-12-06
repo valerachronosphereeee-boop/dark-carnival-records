@@ -1,0 +1,91 @@
+name: Сбор рекордов и публикация сайта
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'   # примерно каждые 30 минут (GitHub может немного задерживать запуск)
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths-ignore: ['.github/**']
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Первая загрузка: файлы сайта и накопленные данные приходят одним архивом bundle.zip.
+      # Распаковываем его в репозиторий, а данные кладём на место (их потом сохранит шаг ветки data).
+      - name: Распаковать bundle.zip
+        if: hashFiles('bundle.zip') != ''
+        run: |
+          rm -rf /tmp/bundle && mkdir -p /tmp/bundle
+          unzip -q bundle.zip -d /tmp/bundle
+          cp -r /tmp/bundle/repo/. .
+          git rm -q bundle.zip
+          git add -A
+          git -c user.name="records-bot" -c user.email="records-bot@users.noreply.github.com" commit -q -m "Файлы сайта из bundle.zip"
+          git push -q origin HEAD:main
+          if [ -d /tmp/bundle/seed ]; then cp -r /tmp/bundle/seed/. .; echo "Данные с ПК добавлены"; fi
+          echo "UNPACKED=1" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Взять накопленные данные из ветки data
+        if: env.UNPACKED != '1'
+        run: |
+          if git ls-remote --exit-code origin data >/dev/null 2>&1; then
+            git fetch --depth 1 origin data
+            git archive FETCH_HEAD | tar -x -C .
+            echo "Данные загружены"
+          else
+            echo "Ветки data пока нет — начинаем с нуля"
+          fi
+
+      - name: Собрать новые забеги (около 22 минут)
+        if: github.event_name != 'push'
+        env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+        run: |
+          if [ -z "$STEAM_API_KEY" ]; then echo "::warning::Нет секрета STEAM_API_KEY — сбор пропущен"; exit 0; fi
+          node collector/collect.js --minutes 22
+
+      - name: Сохранить данные в ветку data
+        if: github.event_name != 'push' || env.UNPACKED == '1'
+        run: |
+          rm -rf /tmp/store && mkdir -p /tmp/store/site/data
+          cp -r data /tmp/store/ 2>/dev/null || true
+          cp site/data/records.json site/data/hero_stats.json /tmp/store/site/data/ 2>/dev/null || true
+          cd /tmp/store
+          git init -q -b data
+          git config user.name "records-bot"
+          git config user.email "records-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Данные на $(date -u '+%Y-%m-%d %H:%M') UTC"
+          git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

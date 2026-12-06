@@ -496,7 +496,7 @@ function readDifficulty(m) {
   const sh = 'set -o pipefail; code=$(curl -s -o /tmp/dc_$3.bz2 -w "%{http_code}" -r 0-1500000 --max-time 40 "$1"); ' +
     'if [ "$code" = 404 ]; then echo gone; exit 0; fi; ' +
     'if [ "$code" != 200 ] && [ "$code" != 206 ]; then echo "http$code"; exit 0; fi; ' +
-    'python3 -c "$2" < /tmp/dc_$3.bz2 | "$4"; rm -f /tmp/dc_$3.bz2';
+    'if [ "$(head -c 3 /tmp/dc_$3.bz2)" = BZh ]; then python3 -c "$2" < /tmp/dc_$3.bz2 | "$4"; else "$4" < /tmp/dc_$3.bz2; fi; rm -f /tmp/dc_$3.bz2';
   return new Promise((resolve) => {
     execFile('bash', ['-c', sh, '_', url, BZ_PREFIX, String(m.id), DIFF_TOOL], { timeout: 90_000, maxBuffer: 1 << 20 }, (err, out) => {
       const t = String(out || '').trim().split('\n').pop();

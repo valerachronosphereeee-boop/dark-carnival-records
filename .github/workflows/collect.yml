@@ -12,6 +12,7 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  actions: write
 
 concurrency:
   group: collect
@@ -105,3 +106,10 @@ jobs:
 
       - id: deploy
         uses: actions/deploy-pages@v4
+
+      # GitHub часто задерживает запуски по расписанию — поэтому каждый сбор сам запускает следующий
+      - name: Запустить следующий сбор
+        if: success() && github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run collect.yml --ref main -R "$GITHUB_REPOSITORY" || echo "::warning::Не удалось запустить следующий сбор"

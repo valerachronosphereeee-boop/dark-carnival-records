@@ -20,6 +20,9 @@ const STEAM = 'https://api.steampowered.com/IDOTA2Match_570';
 const OPENDOTA = 'https://api.opendota.com/api';
 const SEED_SEQ = 7656120194; // seq матча 9120044737 (5 дек 2026) — опорная точка для поиска начала режима
 const HERO_OUT = path.join(ROOT, 'site', 'data', 'hero_stats.json');
+const LB_OUT = path.join(ROOT, 'site', 'data', 'leaderboard.json');
+const LB_TOP = 1000;          // сколько игроков в таблице лидеров
+const LB_KEEP_MIN = 720;      // игроков с лучшей оценкой ниже порога не храним — им не попасть в топ
 const readSiteData = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, 'site', 'data', f), 'utf8'));
 const HEROES = readSiteData('heroes.json');
 const ITEMS = readSiteData('items.json');
@@ -47,7 +50,7 @@ function loadConfig() {
   cfg.top = cfg.top || DC.TOP;
   cfg.loopPauseMinutes = cfg.loopPauseMinutes ?? 1;
   cfg.workers = cfg.workers || 5;
-  cfg.parsePerHour = cfg.parsePerHour ?? 20;
+  cfg.parsePerHour = cfg.parsePerHour ?? 60;
   return cfg;
 }
 
@@ -78,6 +81,9 @@ class Store {
     s.heroWins = s.heroWins || {};
     s.seen = s.seen || [];           // последние id ивентовых матчей, чтобы не считать дважды
     this.seen = new Set(s.seen);
+    this.lbFile = path.join(DATA, 'lb.json');
+    this.lb = readJSON(this.lbFile, { p: {}, av: {} });   // таблица лидеров: игрок → его оценки
+    this.lbSavedAt = Date.now();
     this.matches = this.matches.filter(DC.isRecordRunCompact);
     this.ids = new Set(this.matches.map((m) => m.id));
   }
@@ -96,6 +102,7 @@ class Store {
         if (won) s.heroWins[p.hero_id] = (s.heroWins[p.hero_id] || 0) + 1;
       }
       this.aggregate(raw, won);
+      this.lbAdd(raw, won);
     }
     if (!DC.isRecordRun(raw) || this.ids.has(id)) return false;
     const m = DC.normalize(raw, src);
@@ -153,8 +160,72 @@ class Store {
     }
     writeJSON(HERO_OUT, { generatedAt: Math.floor(Date.now() / 1000), od: s.odHeroes || null, odAt: s.odHeroesAt || 0, heroes, runs: s.runDur || {} });
   }
-  save(cfg) {
+  /** Средние показатели героев для оценки забегов (пересчитываются раз в минуту). */
+  rankHS() {
+    if (this._hs && Date.now() - this._hsAt < 60_000) return this._hs;
+    const heroes = {};
+    for (const [h, a] of Object.entries(this.state.heroAgg || {})) {
+      const b = a.bl;
+      if (!b || !b.n) continue;
+      const mu = b.s.map((x) => x / b.n);
+      heroes[h] = { bl: { n: b.n, mu, sd: b.q.map((q, i) => Math.sqrt(Math.max(0, q / b.n - mu[i] * mu[i]))) } };
+    }
+    this._hs = { heroes, runs: this.state.runDur || {} };
+    this._hsAt = Date.now();
+    return this._hs;
+  }
+  /**
+   * Таблица лидеров: оцениваем забег каждого игрока с открытым профилем по правилам ранга.
+   * Храним только тех, у кого есть шанс попасть в топ-1000 (лучшая оценка не ниже порога).
+   * Запись игрока: [забегов, пройдено, лучшее время, лучшие 10 оценок, последние 10 (мин, оценка)…, лучший забег [id, герой, время, оценка]].
+   */
+  lbAdd(raw, done) {
+    const HS = this.rankHS();
+    const L = this.lb.p, keep = this.lb.keep || LB_KEEP_MIN;
+    const party = raw.players.filter((p) => p.hero_id).length;
+    const tm = Math.max(0, Math.round(((raw.start_time | 0) - DC.MODE_START) / 60));
+    for (const p of raw.players) {
+      const a = p.account_id;
+      if (!a || a === 4294967295 || !p.hero_id) continue;
+      const sc = DC.scoreRun({ h: p.hero_id, d: raw.duration | 0, completed: done, party, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing, de: p.deaths }, HS);
+      if (!sc) continue;
+      let e = L[a];
+      if (!e) { if (sc.score < keep) continue; e = L[a] = [0, 0, 0, [], [], null]; }
+      e[0]++;
+      if (done) { e[1]++; if (!e[2] || raw.duration < e[2]) e[2] = raw.duration | 0; }
+      const best = e[3];
+      best.push(sc.score); best.sort((x, y) => y - x); if (best.length > 10) best.length = 10;
+      const last = e[4];
+      let i = last.length;
+      while (i >= 2 && last[i - 2] > tm) i -= 2;
+      last.splice(i, 0, tm, sc.score);
+      if (last.length > 20) last.splice(0, last.length - 20);
+      if (!e[5] || sc.score > e[5][3]) e[5] = [Number(raw.match_id), p.hero_id, raw.duration | 0, sc.score];
+    }
+  }
+  /** Пересчитать таблицу лидеров, убрать безнадёжных и записать топ-1000 для сайта. */
+  saveLeaderboard() {
+    const L = this.lb.p, rows = [];
+    for (const [a, e] of Object.entries(L)) {
+      if (e[0] < 5) continue;
+      const avg = (arr) => arr.reduce((x, y) => x + y, 0) / arr.length;
+      const recent = []; for (let i = e[4].length - 1; i >= 1 && recent.length < 10; i -= 2) recent.push(e[4][i]);
+      rows.push([Number(a), Math.round(0.7 * avg(e[3]) + 0.3 * avg(recent)), e[0], e[1], e[2], ...(e[5] || [0, 0, 0, 0])]);
+    }
+    rows.sort((x, y) => y[1] - x[1] || y[7] - x[7]);
+    const cutoff = rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0;
+    this.lb.keep = Math.max(LB_KEEP_MIN, cutoff ? cutoff - 60 : 0);
+    for (const [a, e] of Object.entries(L)) if (!e[3].length || e[3][0] < this.lb.keep) delete L[a];
+    const top = rows.slice(0, LB_TOP);
+    const names = {}, av = {};
+    for (const r of top) { if (this.names[r[0]]) names[r[0]] = this.names[r[0]]; if (this.lb.av[r[0]]) av[r[0]] = this.lb.av[r[0]]; }
+    writeJSON(this.lbFile, this.lb);
+    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff, rows: top, names, av });
+    this.lbSavedAt = Date.now();
+  }
+  save(cfg, final) {
     this.saveHeroStats();
+    if (final || Date.now() - this.lbSavedAt > 180_000) this.saveLeaderboard();
     this.matches = DC.prune(this.matches, cfg.top);
     this.ids = new Set(this.matches.map((m) => m.id));
     this.state.seen = [...this.seen].slice(-50000);
@@ -432,7 +503,7 @@ async function candidatePass(cfg, store, deadline) {
     n++;
     for (const m of list) {
       if (Number(m.match_id) === id) { if (store.consider(m, 'steam', cfg.modeStart, { candidate: true })) added++; }
-      else { s.checked++; if (store.consider(m, 'steam', cfg.modeStart)) added++; }   // соседние матчи — обычная статистика
+      else if (store.consider(m, 'steam', cfg.modeStart, { candidate: true })) added++;   // соседей учтёт обычный скан
     }
     if (n % 20 === 0) { store.save(cfg); log(`кандидаты в рекорды: проверено ${n}, осталось ${s.cand.length}`); }
   }
@@ -473,6 +544,7 @@ async function parsePass(cfg, store) {
   let got = 0;
   const byId = new Map(store.matches.map((m) => [m.id, m]));
   const take = (m, raw) => {
+    if (raw) DC.setReplay(m, raw);   // адрес записи нужен для сложности, даже если урон ещё не разобран
     if (!DC.attachParsed(m, raw, heroShort)) return false;
     for (const p of raw.players || []) if (p.account_id && p.personaname) store.names[p.account_id] = p.personaname;
     got++;
@@ -489,9 +561,11 @@ async function parsePass(cfg, store) {
   }
   // 2) запросить новые в пределах лимита
   if (now - P.hour > 3600_000) { P.hour = now; P.count = 0; }
-  const room = Math.min(cfg.parsePerHour - P.count, 6 - Object.keys(P.pending).length);
+  const room = Math.min(cfg.parsePerHour - P.count, 30 - Object.keys(P.pending).length);
   if (room > 0) {
-    const cand = store.matches.filter((m) => m.px === undefined && !P.pending[m.id]).sort((a, b) => parsePriority(b) - parsePriority(a));
+    // сначала забеги без известной сложности — от самых быстрых, потом остальные по силе
+    const pr = (m) => (m.df === undefined && !m.rs ? 1e9 - m.d * 1e5 : 0) + parsePriority(m);
+    const cand = store.matches.filter((m) => m.px === undefined && !P.pending[m.id]).sort((a, b) => pr(b) - pr(a));
     for (const m of cand.slice(0, room)) {
       P.count++;
       const raw = await getJSON(`${OPENDOTA}/matches/${m.id}`, null, 2).catch(() => null);
@@ -564,13 +638,20 @@ async function difficultyPass(cfg, store, deadline) {
 async function resolveNames(cfg, store) {
   const need = new Set();
   for (const m of store.matches) for (const p of m.p) if (p.a && !store.names[p.a]) need.add(p.a);
+  try {
+    const top = JSON.parse(fs.readFileSync(LB_OUT, 'utf8')).rows || [];
+    let n = 0;
+    for (const r of top) if ((!store.names[r[0]] || !store.lb.av[r[0]]) && n++ < 400) need.add(r[0]);
+  } catch { /* таблицы ещё нет */ }
   const ids = [...need];
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100).map((a) => (BigInt(a) + 76561197960265728n).toString());
     const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=${encodeURIComponent(cfg.steamApiKey)}&steamids=${chunk.join(',')}`;
     const j = await getJSON(url, cfg).catch(() => null);
     for (const pl of (j && j.response && j.response.players) || []) {
-      store.names[Number(BigInt(pl.steamid) - 76561197960265728n)] = pl.personaname;
+      const acc = Number(BigInt(pl.steamid) - 76561197960265728n);
+      store.names[acc] = pl.personaname;
+      if (pl.avatarhash) store.lb.av[acc] = pl.avatarhash;
     }
   }
 }
@@ -619,19 +700,21 @@ async function runOnce(cfg, store, minutes) {
   // OpenDota (счётчики, список кандидатов, разбор записей) работает параллельно и не задерживает Steam
   const side = (async () => {
     try { a += await opendotaPass(cfg, store); } catch (e) { log('OpenDota: ошибка —', e.message); }
-    try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
-    try { await difficultyPass(cfg, store, deadline); } catch (e) { log('сложность: ошибка —', e.message); }
-  })();
-  const main = (async () => {
-    const until = Math.max(deadline, Date.now() + minutes * 60_000);
-    try { b += await candidatePass(cfg, store, until); } catch (e) { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }
-    if (Date.now() < until && !(store.state.cand && store.state.cand.length)) {
-      try { b += await sequencePass(cfg, store, until); } catch (e) { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }
+    // разбор записей и сложность — несколько кругов за запуск: запросили → через пару минут забрали → прочитали сложность
+    while (Date.now() < deadline - 90_000) {
+      try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
+      try { await difficultyPass(cfg, store, deadline); } catch (e) { log('сложность: ошибка —', e.message); }
+      await sleep(Math.max(0, Math.min(240_000, deadline - 90_000 - Date.now())));
     }
   })();
+  // скан всех матчей (рекорды, средние героев, таблица лидеров) и проверка кандидатов идут одновременно
+  const main = Promise.all([
+    candidatePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }),
+    sequencePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }),
+  ]);
   await Promise.all([side, main]);
   await resolveNames(cfg, store).catch((e) => log('ники: ошибка —', e.message));
-  store.save(cfg);
+  store.save(cfg, true);
   const behind = !store.state.backfillDone || (store.state.scanTime || 0) < Date.now() / 1000 - 3600;
   log(`готово: +${a + b} побед, в рекордах ${store.matches.length}, кандидатов осталось ${(store.state.cand || []).length}` +
     (behind && store.state.scanTime ? ` (скан догоняет: ${new Date(store.state.scanTime * 1000).toLocaleString('ru-RU')})` : ''));

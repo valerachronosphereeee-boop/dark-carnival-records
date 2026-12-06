@@ -404,3 +404,4 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 .lb-pages { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 0; }
 .lb-pages a { padding: 5px 10px; border: 1px solid var(--steel-600); border-radius: var(--r-sm); text-decoration: none; color: var(--text); font-size: 14px; }
 .lb-pages a.on { border-color: var(--brass); color: var(--brass-hi); }
+.mmr-spark { display: block; width: 100%; max-width: 460px; height: 54px; margin: 10px 0 2px; opacity: .9; }

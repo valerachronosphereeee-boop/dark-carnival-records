@@ -389,15 +389,38 @@
     return r;
   }
 
+  // последняя удачная загрузка игрока хранится в браузере: если OpenDota откажет, покажем её
+  const cacheGet = (id) => { try { return JSON.parse(localStorage.getItem('dc_p_' + id) || 'null'); } catch { return null; } };
+  const cacheSet = (id, v) => { try { localStorage.setItem('dc_p_' + id, JSON.stringify(v)); } catch { /* места нет — не страшно */ } };
+  /** Запрос к OpenDota: при минутном лимите ждём и повторяем, дневной лимит сообщаем отдельно. */
+  async function odFetch(url) {
+    for (let i = 0; i < 3; i++) {
+      const r = await fetch(url);
+      if (r.ok) return r.json();
+      if (r.status !== 429) throw new Error('OpenDota ответила ' + r.status);
+      const t = await r.text().catch(() => '');
+      if (/daily/i.test(t)) { const e = new Error('daily'); e.daily = true; throw e; }
+      await new Promise((res) => setTimeout(res, 2500 * (i + 1)));
+    }
+    const e = new Error('busy'); e.busy = true; throw e;
+  }
   async function loadPlayer(id, force) {
     if (!force && PCACHE.has(id)) return PCACHE.get(id);
     const q = PROJ.map((p) => 'project=' + p).join('&');
-    const [prof, list] = await Promise.all([
-      fetch(`${OD}/players/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`${OD}/players/${id}/matches?significant=0&game_mode=${DC.EVENT_GAME_MODE}&${q}`).then((r) => { if (!r.ok) throw new Error('OpenDota ответила ' + r.status); return r.json(); }),
-    ]);
+    let prof = null, list = null, stale = 0, why = null;
+    try {
+      [prof, list] = await Promise.all([
+        odFetch(`${OD}/players/${id}`).catch((e) => { if (e.daily) throw e; return null; }),
+        odFetch(`${OD}/players/${id}/matches?significant=0&game_mode=${DC.EVENT_GAME_MODE}&${q}`),
+      ]);
+      cacheSet(id, { at: Date.now(), prof, list });
+    } catch (e) {
+      const c = cacheGet(id);
+      if (!c) throw e;
+      prof = c.prof; list = c.list; stale = c.at; why = e;
+    }
     const runs = (Array.isArray(list) ? list : []).filter((x) => (x.start_time | 0) >= DC.MODE_START).map((x) => toRun(x, id)).sort((a, b) => b.t - a.t);
-    const P = { id, prof: prof && prof.profile, runs, at: Date.now() };
+    const P = { id, prof: prof && prof.profile, runs, at: Date.now(), stale, why };
     PCACHE.set(id, P);
     return P;
   }
@@ -457,7 +480,7 @@
     main.innerHTML = `<div class="wrap page"><p class="muted">Собираю забеги игрока ${id}…</p></div>`;
     let P;
     try { P = await loadPlayer(id); } catch (e) {
-      main.innerHTML = `<div class="wrap page"><div class="empty"><b>Не удалось загрузить игры</b>${esc(e.message)}. Попробуйте обновить страницу через минуту.</div></div>`;
+      main.innerHTML = `<div class="wrap page"><div class="empty">${odErrText(e)}</div></div>`;
       return;
     }
     const mine = meGet() === id;
@@ -564,14 +587,20 @@
 
     main.innerHTML = `<div class="wrap page">${head}${rank}${ledger}${skills}${bestRuns}${heroesTbl}${items}${matesHtml}${recHtml}${achHtml}${allRuns}
       <p class="note">Данные об играх — OpenDota. Сложность видна только у забегов из базы рекордов, остальным в оценке засчитывается средняя.</p></div>`;
+    if (P.stale) main.querySelector('.page').insertAdjacentHTML('afterbegin', `<p class="note" style="margin:0 0 18px">${P.why && P.why.daily ? 'OpenDota на сегодня исчерпала лимит запросов для вашего интернета (обнулится в 03:00 по Москве)' : 'OpenDota сейчас не отвечает'} — показаны данные, сохранённые ${dateOf(Math.floor(P.stale / 1000))}.</p>`);
     bindMe(id);
     main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = () => go(tr.dataset.href)));
     if ($('#morebtn')) $('#morebtn').onclick = () => { $('#runbody').innerHTML = listRows(runs); $('#morebtn').remove(); main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = () => go(tr.dataset.href))); };
     // ники напарников подтягиваем после отрисовки
-    for (const [a] of mates.slice(0, 6)) {
-      if (DATA.names[a]) continue;
-      fetch(`${OD}/players/${a}`).then((r) => r.json()).then((j) => { const n = j && j.profile && j.profile.personaname; if (n) { DATA.names[a] = n; const el = main.querySelector(`[data-acc="${a}"] b`); if (el) el.textContent = n; } }).catch(() => {});
+    for (const [a] of mates.slice(0, 4)) {
+      if (DATA.names[a] || P.stale) continue;
+      fetch(`${OD}/players/${a}`).then((r) => (r.ok ? r.json() : null)).then((j) => { const n = j && j.profile && j.profile.personaname; if (n) { DATA.names[a] = n; const el = main.querySelector(`[data-acc="${a}"] b`); if (el) el.textContent = n; } }).catch(() => {});
     }
+  }
+  function odErrText(e) {
+    if (e.daily) return '<b>OpenDota на сегодня перестала отвечать вашему интернету</b>У бесплатной OpenDota есть дневной лимит запросов на один интернет-адрес, и сегодня он исчерпан. Обычно его съедают другие программы, которые ходят в OpenDota с этого же интернета. Лимит обнулится в 03:00 по Москве — тогда кабинет снова откроется.';
+    if (e.busy) return '<b>OpenDota сейчас перегружена</b>Обновите страницу через минуту.';
+    return `<b>Не удалось загрузить игры</b>${esc(e.message)}. Попробуйте обновить страницу через минуту.`;
   }
   function bindMe(id) {
     if ($('#melogout')) $('#melogout').onclick = () => { meSet(0); go('#/me'); };

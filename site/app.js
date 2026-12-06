@@ -110,6 +110,7 @@
     else if (parts[0] === 'me') { setNav('me'); const me = meGet(); if (me) await viewPlayer(main, me); else viewMeForm(main); }
     else if (parts[0] === 'p' && Number(parts[1])) { setNav(meGet() === Number(parts[1]) ? 'me' : ''); await viewPlayer(main, Number(parts[1])); }
     else if (parts[0] === 'rank') { setNav('me'); viewRankInfo(main); }
+    else if (parts[0] === 'top') { setNav('top'); await viewTop(main, q); }
     else { setNav('records'); viewRecords(main, parts[0] === 'r' ? parts[1] : null, q); }
     renderFooter();
   }
@@ -501,15 +502,19 @@
       return;
     }
 
-    // ранг
+    // ранг и место в таблице лидеров
+    const lb = await loadLB();
+    const place = lb.pos.get(id);
+    const emb = (html) => `<div class="emb-wrap">${html}${place ? `<a class="lbpos" href="#/top?find=${id}" title="Место в таблице лидеров">#${place}</a>` : ''}</div>`;
+    const lbLine = place ? `<p class="lbline">Место <b>#${place}</b> в <a href="#/top?find=${id}">таблице лидеров</a></p>` : lb.cutoff ? `<p class="mini-note">В <a href="#/top">таблицу лидеров</a> (топ-1000) попадают игроки с рейтингом от ${lb.cutoff}.</p>` : '';
     let rank;
     if (noBase) rank = `<div class="rankcard"><div><h2>Ранг Балагана</h2><p class="muted">Средние показатели героев ещё собираются — ранг откроется после ближайшего обновления данных (обычно в течение часа).</p></div></div>`;
     else if (R.calib != null) rank = `<div class="rankcard">${emblem(0, 0, 112)}<div><h2>Калибровка: ${R.calib} из ${R.need}</h2><p class="muted">Ранг появится после ${R.need} оценённых забегов.</p></div></div>`;
-    else rank = `<div class="rankcard" style="--tc:${R.color}">${emblem(R.tier, R.div, 128)}
+    else rank = `<div class="rankcard" style="--tc:${R.color}">${emb(emblem(R.tier, R.div, 128))}
         <div class="rk-main"><span class="rk-lbl">Ранг Балагана</span><h2>${esc(R.name)}${R.div ? ' ' + ['', 'I', 'II', 'III'][R.div] : ''}</h2>
           <div class="rk-num"><b>${R.r}</b> рейтинга</div>
           ${R.next ? `<div class="rk-bar"><i style="width:${Math.round(R.prog * 100)}%"></i></div><p class="muted">До ранга «${esc(R.nextName)}» — ${R.next - R.r} очков рейтинга.</p>` : '<p class="muted">Высший ранг режима.</p>'}
-          <p class="mini-note">Рейтинг: 70% — средняя оценка 10 лучших забегов, 30% — 10 последних. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
+          ${lbLine}<p class="mini-note">Рейтинг: 70% — средняя оценка 10 лучших забегов, 30% — 10 последних. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
 
     const best = done.length ? Math.min(...done.map((r) => r.d)) : 0;
     const avgSc = scored.length ? Math.round(scored.reduce((a, r) => a + r.sc.score, 0) / scored.length) : 0;
@@ -606,6 +611,63 @@
     if ($('#melogout')) $('#melogout').onclick = () => { meSet(0); go('#/me'); };
     if ($('#meset')) $('#meset').onclick = () => { meSet(id); render(); };
     if ($('#merefresh')) $('#merefresh').onclick = async () => { PCACHE.delete(id); render(); };
+  }
+
+  // ---------- таблица лидеров ----------
+  let LB = null, LBat = 0;
+  async function loadLB() {
+    if (LB && Date.now() - LBat < 300_000) return LB;
+    try { LB = await getJSON('data/leaderboard.json'); } catch { LB = LB || { rows: [], names: {}, av: {} }; }
+    LB.rows = LB.rows || []; LB.names = LB.names || {}; LB.av = LB.av || {};
+    LB.pos = new Map(LB.rows.map((r, i) => [r[0], i + 1]));
+    LBat = Date.now();
+    return LB;
+  }
+  async function viewTop(main, q) {
+    main.innerHTML = '<div class="wrap page"><p class="muted">Загружаю таблицу лидеров…</p></div>';
+    const lb = await loadLB();
+    const rows = lb.rows, me = meGet(), per = 100;
+    const find = Number(q.get('find')) || 0;
+    let page = Math.max(1, Number(q.get('page')) || 1);
+    if (find && lb.pos.get(find)) page = Math.ceil(lb.pos.get(find) / per);
+    const pages = Math.max(1, Math.ceil(rows.length / per));
+    page = Math.min(page, pages);
+    const nm = (a) => lb.names[a] || DATA.names[a] || 'Игрок ' + a;
+    const ava = (a) => (lb.av[a] ? `<img class="lb-ava" loading="lazy" src="https://avatars.steamstatic.com/${lb.av[a]}_medium.jpg" alt="">` : '<span class="lb-ava"></span>');
+    const rowHtml = (r, i) => {
+      const [a, R, n, c, bt, mid, bh, bd] = r, T = DC.tierOf(R);
+      return `<tr class="clk ${a === find || a === me ? 'me' : ''}" data-href="#/p/${a}">
+        <td class="lb-place">${i + 1}</td>
+        <td><span class="lb-who">${ava(a)}<b>${esc(nm(a))}</b></span></td>
+        <td><span class="lb-rank">${emblem(T.tier, T.div, 34)}<span>${esc(T.name)}${T.div ? ' ' + ['', 'I', 'II', 'III'][T.div] : ''}</span></span></td>
+        <td><b>${R}</b></td><td>${n}</td><td>${c ? DC.fmtTime(bt) : '—'}</td>
+        <td>${mid ? `<a class="lb-best" href="#/match/${mid}" title="Лучший забег">${heroImg(bh)}<span>${DC.fmtTime(bd)}</span></a>` : '—'}</td></tr>`;
+    };
+    const head = `<h1 class="me-h1">Таблица лидеров</h1>
+      <p class="lead">Топ-${num(1000)} игроков Балагана безумия по рейтингу ранга. В таблицу попадают игроки с открытой историей матчей и минимум 5 оценёнными забегами.</p>
+      <div class="ledger me-ledger"><div><b>${num(lb.rated || 0)}</b><span>игроков с рейтингом</span></div>
+        <div><b>${lb.cutoff || '—'}</b><span>рейтинг для входа в топ-1000</span></div>
+        <div><b>${lb.generatedAt ? dateOf(lb.generatedAt) : '—'}</b><span>обновлено</span></div></div>
+      <div class="lb-tools"><input class="inp" id="lbfind" placeholder="Найти игрока в таблице по нику">
+        ${me ? (lb.pos.get(me) ? `<a class="btn ghost" href="#/top?find=${me}">Моё место: #${lb.pos.get(me)}</a>` : '<span class="muted">Вас пока нет в топ-1000</span>') : '<a class="btn ghost" href="#/me">Войти в кабинет</a>'}</div>`;
+    if (!rows.length) {
+      main.innerHTML = `<div class="wrap page">${head}<div class="empty"><b>Таблица заполняется</b>Сборщик оценивает забеги всех игроков по мере просмотра матчей. Первые игроки появятся после ближайшего обновления данных.</div></div>`;
+      return;
+    }
+    const table = (list) => `<div class="scroll"><table class="tbl runs lb"><thead><tr><th>#</th><th>Игрок</th><th>Ранг</th><th>Рейтинг</th><th>Забегов</th><th>Лучшее время</th><th>Лучший забег</th></tr></thead><tbody>${list}</tbody></table></div>`;
+    const pager = pages > 1 ? `<div class="lb-pages">${Array.from({ length: pages }, (_, i) => `<a class="${i + 1 === page ? 'on' : ''}" href="#/top?page=${i + 1}">${i * per + 1}–${Math.min(rows.length, (i + 1) * per)}</a>`).join('')}</div>` : '';
+    main.innerHTML = `<div class="wrap page">${head}<div id="lbbody">${table(rows.slice((page - 1) * per, page * per).map((r, k) => rowHtml(r, (page - 1) * per + k)).join(''))}${pager}</div>
+      <p class="note">Рейтинг в таблице считается по забегам, которые просмотрел сборщик, и обновляется примерно раз в 25 минут — поэтому он может немного отличаться от рейтинга в личном кабинете. Сложность забега в таблице не учитывается.</p></div>`;
+    const bind = () => main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) go(tr.dataset.href); }));
+    bind();
+    if (find) { const tr = main.querySelector('tr.me'); if (tr) tr.scrollIntoView({ block: 'center' }); }
+    $('#lbfind').oninput = (e) => {
+      const t = e.target.value.trim().toLowerCase();
+      $('#lbbody').innerHTML = t
+        ? table(rows.map((r, i) => [r, i]).filter(([r]) => nm(r[0]).toLowerCase().includes(t)).slice(0, 200).map(([r, i]) => rowHtml(r, i)).join('') || '<tr><td colspan="7" class="muted">Никого не нашлось</td></tr>')
+        : table(rows.slice((page - 1) * per, page * per).map((r, k) => rowHtml(r, (page - 1) * per + k)).join('')) + pager;
+      bind();
+    };
   }
 
   function viewRankInfo(main) {

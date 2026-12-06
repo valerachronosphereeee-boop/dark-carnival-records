@@ -87,6 +87,8 @@ class Store {
     try { fs.unlinkSync(path.join(DATA, 'lb.json')); } catch { /* старой таблицы уже нет */ }
     this.lbFile = path.join(DATA, 'mmr.json.gz');
     this.lb = readGz(this.lbFile, { p: {}, av: {} });   // MMR Балагана: игрок → [сумма изменений, забегов, пройдено, лучшее время, лучший забег]
+    // MMR считается сканом ровно по одному разу на матч; данные другой версии подсчёта начинаем заново вместе с пересмотром истории
+    if (this.lb.v !== 2) { this.lb = { p: {}, av: this.lb.av || {}, v: 2 }; delete this.state.mmrRedo; }
     this.lbSavedAt = Date.now();
     this.matches = this.matches.filter(DC.isRecordRunCompact);
     this.ids = new Set(this.matches.map((m) => m.id));
@@ -106,7 +108,6 @@ class Store {
         if (won) s.heroWins[p.hero_id] = (s.heroWins[p.hero_id] || 0) + 1;
       }
       this.aggregate(raw, won);
-      this.lbAdd(raw, won);
     }
     if (!DC.isRecordRun(raw) || this.ids.has(id)) return false;
     const m = DC.normalize(raw, src);
@@ -212,7 +213,7 @@ class Store {
     const names = {}, av = {};
     for (const r of top) { if (this.names[r[0]]) names[r[0]] = this.names[r[0]]; if (this.lb.av[r[0]]) av[r[0]] = this.lb.av[r[0]]; }
     writeGz(this.lbFile, this.lb);
-    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff: rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0, rows: top, names, av });
+    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff: rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0, redo: mmrRedoLeft(this.state), rows: top, names, av });
     this.lbSavedAt = Date.now();
   }
   save(cfg, final) {
@@ -378,6 +379,7 @@ async function scanRange(cfg, store, r, deadline, stats) {
       if (r.to != null && m.match_seq_num >= r.to) { r.cur = r.to; break; }
       store.state.checked++;
       if (store.consider(m, 'steam', cfg.modeStart)) stats.added++;
+      if (DC.isEventMatch(m, cfg.modeStart)) store.lbAdd(m, DC.isCompleted(m));   // MMR: каждый участок скана проходится ровно один раз
       if (m.game_mode === DC.EVENT_GAME_MODE) store.state.lastMatchTime = Math.max(store.state.lastMatchTime || 0, m.start_time);
       r.cur = m.match_seq_num + 1;
       last = m;
@@ -413,6 +415,66 @@ async function sequencePass(cfg, store, deadline) {
   s.scanTime = open.length ? Math.min(...open.map((r) => r.t || 0)) : (s.ranges[0] && s.ranges[0].t) || 0;
   s.backfillDone = open.length === 0;
   return stats.added;
+}
+
+// ---------------- MMR: пересмотр истории, просканированной до появления MMR ----------------
+/** Запомнить, какие участки скан уже прошёл (их забеги в MMR ещё не попали). Вызывать до начала скана. */
+function mmrSnapshot(s) {
+  if (s.mmrRedo) return;
+  if (!s.ranges || !s.ranges.length) { s.mmrRedo = { chunks: [], total: 0 }; return; }
+  const open = s.ranges.filter((r) => r.to != null).map((r) => [r.cur, r.to]).sort((x, y) => x[0] - y[0]);
+  const live = s.ranges.find((r) => r.to == null);
+  s.mmrRedo = { snap: { open, live: live ? live.cur : 0 } };
+}
+/** Доля истории, которую ещё осталось пересмотреть для MMR (0 — готово). */
+function mmrRedoLeft(s) {
+  const R = s.mmrRedo;
+  if (!R || R.snap) return R ? 1 : 0;
+  if (!R.total) return 0;
+  const left = R.chunks.reduce((x, c) => x + Math.max(0, c.to - c.cur), 0);
+  return Math.round((left / R.total) * 1000) / 1000;
+}
+async function mmrRedoPass(cfg, store, deadline) {
+  const R = store.state.mmrRedo;
+  if (!R) return;
+  if (R.snap) {
+    let p = await findStartSeq(cfg);
+    const gaps = [];
+    for (const [cur, to] of R.snap.open) { if (p < cur) gaps.push([p, cur]); p = Math.max(p, to); }
+    if (p < R.snap.live) gaps.push([p, R.snap.live]);
+    const total = gaps.reduce((x, [a, b]) => x + b - a, 0), size = Math.max(1, Math.ceil(total / 6));
+    R.chunks = [];
+    for (const [a, b] of gaps) for (let x = a; x < b; x += size) R.chunks.push({ cur: x, to: Math.min(b, x + size) });
+    R.total = total;
+    delete R.snap;
+    log(`MMR: пересматриваю уже просканированную историю — ${R.chunks.length} участков`);
+  }
+  const busy = new Set();
+  const worker = async () => {
+    while (Date.now() < deadline) {
+      const c = R.chunks.find((x) => x.cur < x.to && !busy.has(x));
+      if (!c) return;
+      busy.add(c);
+      try {
+        while (Date.now() < deadline && c.cur < c.to) {
+          const list = await steamSeq(cfg, c.cur, 100);
+          if (!list.length) { c.cur = c.to; break; }
+          for (const m of list) {
+            if (m.match_seq_num >= c.to) { c.cur = c.to; break; }
+            if (DC.isEventMatch(m, cfg.modeStart)) store.lbAdd(m, DC.isCompleted(m));
+            c.cur = m.match_seq_num + 1;
+          }
+        }
+      } catch (e) {
+        if (e.fatal) throw e;
+        log('MMR: пересмотр — ' + e.message + ' — жду и продолжаю');
+        await sleep(20_000);
+      } finally { busy.delete(c); }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  R.chunks = R.chunks.filter((c) => c.cur < c.to);
+  if (!R.chunks.length && R.total) { log('MMR: история пересмотрена полностью'); R.total = 0; }
 }
 
 // ---------------- OpenDota: быстрый старт ----------------
@@ -700,7 +762,9 @@ async function runOnce(cfg, store, minutes) {
     }
   })();
   // скан всех матчей (рекорды, средние героев, таблица лидеров) и проверка кандидатов идут одновременно
+  mmrSnapshot(store.state);   // до первого запроса скана — чтобы не посчитать матч дважды
   const main = Promise.all([
+    mmrRedoPass(cfg, store, deadline).catch((e) => { log('MMR: ошибка пересмотра —', e.message); if (e.fatal) throw e; }),
     candidatePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }),
     sequencePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }),
   ]);

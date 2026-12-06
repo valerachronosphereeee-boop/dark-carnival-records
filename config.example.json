@@ -1,0 +1,8 @@
+{
+  "steamApiKey": "",
+  "port": 8080,
+  "requestDelayMs": 800,
+  "loopPauseMinutes": 2,
+  "modeStart": "2026-12-03T00:00:00Z",
+  "top": 20
+}

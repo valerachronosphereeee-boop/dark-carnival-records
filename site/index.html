@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Балаган безумия — рекорды | Dota 2, Тёмный карнавал</title>
+  <meta name="description" content="Рекорды режима Dota 2 «Балаган безумия» из события «Тёмный карнавал»: самые быстрые забеги, урон, крипы, золото, билды игроков и статистика героев.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">К содержимому</a>
+
+  <header class="topbar">
+    <div class="topbar-in">
+      <a class="brand" href="#/" aria-label="На главную">
+        <img src="favicon.svg" alt="" width="34" height="34">
+        <span class="brand-txt"><b>Балаган безумия</b><small>Dota 2, Тёмный карнавал</small></span>
+      </a>
+      <nav class="nav" aria-label="Разделы">
+        <a href="#/" data-nav="records">Рекорды</a>
+        <a href="#/heroes" data-nav="heroes">Герои</a>
+      </nav>
+      <form class="find" id="findform" role="search">
+        <label class="sr" for="findid">Номер матча</label>
+        <input id="findid" inputmode="numeric" autocomplete="off" placeholder="Номер матча, например 9120044737">
+        <button type="submit">Открыть матч</button>
+      </form>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1"></main>
+
+  <footer class="foot">
+    <div class="foot-in">
+      <p id="updated"></p>
+      <p class="muted">Данные: Steam Web API и OpenDota. В рекорды попадают только забеги, пройденные до конца и не дольше 40 минут (победа, у героев 15-й уровень и выше).
+        Урон, хил и «Урона затанчено» берутся из записей матчей — их разбирает OpenDota, начиная с самых сильных забегов.</p>
+      <p class="muted">Фанатский сайт, не связан с Valve. Dota 2 и изображения героев и предметов принадлежат Valve Corporation.</p>
+    </div>
+  </footer>
+
+  <div class="tip" id="tip" role="tooltip" hidden></div>
+
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

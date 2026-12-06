@@ -1,0 +1,14 @@
+{
+  "name": "dark-carnival-records",
+  "version": "1.0.0",
+  "description": "Рекорды режима Midway of Madness (Тёмный карнавал, Dota 2)",
+  "private": true,
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "collect": "node collector/collect.js",
+    "collect:loop": "node collector/collect.js --loop",
+    "add": "node collector/collect.js add",
+    "rebuild": "node collector/collect.js rebuild"
+  }
+}

@@ -1,0 +1,583 @@
+#!/usr/bin/env node
+/*
+ * Сборщик матчей Midway of Madness («Тёмный карнавал», Dota 2).
+ *
+ *   node collector/collect.js                 — один проход (история режима + скан всех матчей Steam)
+ *   node collector/collect.js --loop          — работать постоянно
+ *   node collector/collect.js --minutes 20    — ограничить проход по времени
+ *   node collector/collect.js add 9120044737  — добавить матч(и) вручную
+ *   node collector/collect.js rebuild         — пересобрать файл сайта
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const DC = require('../site/core.js');
+
+const ROOT = path.join(__dirname, '..');
+const DATA = path.join(ROOT, 'data');
+const OUT = path.join(ROOT, 'site', 'data', 'records.json');
+const STEAM = 'https://api.steampowered.com/IDOTA2Match_570';
+const OPENDOTA = 'https://api.opendota.com/api';
+const SEED_SEQ = 7656120194; // seq матча 9120044737 (5 дек 2026) — опорная точка для поиска начала режима
+const HERO_OUT = path.join(ROOT, 'site', 'data', 'hero_stats.json');
+const readSiteData = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, 'site', 'data', f), 'utf8'));
+const HEROES = readSiteData('heroes.json');
+const ITEMS = readSiteData('items.json');
+const ABILS = readSiteData('abilities.json');
+const heroShort = (id) => (HEROES[id] ? HEROES[id].s : '');
+const isTalent = (id) => !!(ABILS[id] && ABILS[id].t);
+/** Предмет считается частью билда (не расходник, не рецепт, не подбираемый бонус карнавала). */
+const isBuildItem = (id) => {
+  if (!id || DC.JUNK_ITEMS.has(id)) return false;
+  const it = ITEMS[id];
+  if (!it) return true;
+  return !(it.k && (it.k.startsWith('dark_carnival_') || it.k.includes('recipe'))) && it.n !== 'Рецепт';
+};
+
+// ---------------- конфиг и хранилище ----------------
+function loadConfig() {
+  let cfg = {};
+  const f = path.join(ROOT, 'config.json');
+  if (fs.existsSync(f)) cfg = JSON.parse(fs.readFileSync(f, 'utf8'));
+  cfg.steamApiKey = process.env.STEAM_API_KEY || cfg.steamApiKey || '';
+  // Steam не любит частые запросы: не чаще раза в 1,3 секунды, дальше скорость подстраивается сама
+  cfg.requestDelayMs = Math.max(cfg.requestDelayMs ?? 1500, 1300);
+  cfg.baseDelayMs = cfg.requestDelayMs;
+  cfg.modeStart = Math.max(DC.MODE_START, cfg.modeStart ? Math.floor(Date.parse(cfg.modeStart) / 1000) || 0 : 0);
+  cfg.top = cfg.top || DC.TOP;
+  cfg.loopPauseMinutes = cfg.loopPauseMinutes ?? 1;
+  cfg.workers = cfg.workers || 5;
+  cfg.parsePerHour = cfg.parsePerHour ?? 20;
+  return cfg;
+}
+
+function readJSON(file, def) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return def; }
+}
+function writeJSON(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj));
+  fs.renameSync(tmp, file);
+}
+
+class Store {
+  constructor() {
+    this.matchesFile = path.join(DATA, 'matches.json');
+    this.stateFile = path.join(DATA, 'state.json');
+    this.namesFile = path.join(DATA, 'players.json');
+    this.matches = readJSON(this.matchesFile, []);
+    this.state = readJSON(this.stateFile, {});
+    this.names = readJSON(this.namesFile, {});
+    const s = this.state;
+    s.checked = s.checked || 0;      // сколько матчей Dota просмотрено при скане
+    s.event = s.event || 0;          // из них матчей Midway of Madness
+    s.wins = s.wins || 0;
+    s.losses = s.losses || 0;
+    s.heroGames = s.heroGames || {};
+    s.heroWins = s.heroWins || {};
+    s.seen = s.seen || [];           // последние id ивентовых матчей, чтобы не считать дважды
+    this.seen = new Set(s.seen);
+    this.matches = this.matches.filter(DC.isRecordRunCompact);
+    this.ids = new Set(this.matches.map((m) => m.id));
+  }
+  /** Учесть матч. Возвращает true, если он добавлен в рекорды. */
+  consider(raw, src, modeStart, opts) {
+    if (!DC.isEventMatch(raw, modeStart)) return false;
+    const id = Number(raw.match_id);
+    if (!(opts && opts.candidate) && !this.seen.has(id)) {
+      this.seen.add(id);
+      const s = this.state;
+      s.event++;
+      const won = DC.isCompleted(raw);
+      won ? s.wins++ : s.losses++;
+      for (const p of raw.players) {
+        s.heroGames[p.hero_id] = (s.heroGames[p.hero_id] || 0) + 1;
+        if (won) s.heroWins[p.hero_id] = (s.heroWins[p.hero_id] || 0) + 1;
+      }
+      this.aggregate(raw, won);
+    }
+    if (!DC.isRecordRun(raw) || this.ids.has(id)) return false;
+    const m = DC.normalize(raw, src);
+    for (const p of m.p) if (p.nm) { if (p.a) this.names[p.a] = p.nm; delete p.nm; }
+    this.matches.push(m);
+    this.ids.add(id);
+    return true;
+  }
+  /** Статистика героев: что собирают, какую способность качают, с кем выигрывают. */
+  aggregate(raw, won) {
+    const A = (this.state.heroAgg = this.state.heroAgg || {});
+    const inc = (o, k) => { const r = o[k] || (o[k] = [0, 0]); r[0]++; if (won) r[1]++; };
+    const heroes = raw.players.map((p) => p.hero_id);
+    for (const p of raw.players) {
+      const h = p.hero_id;
+      if (!h) continue;
+      const a = A[h] || (A[h] = { g: 0, w: 0, d: 0, it: {}, ab: {}, fv: {}, pr: {} });
+      a.g++;
+      if (won) { a.w++; a.d += raw.duration | 0; }
+      const items = new Set([p.item_0, p.item_1, p.item_2, p.item_3, p.item_4, p.item_5, p.backpack_0, p.backpack_1, p.backpack_2].map((x) => x | 0).filter(isBuildItem));
+      for (const id of items) inc(a.it, id);
+      const ups = Array.isArray(p.ability_upgrades) ? p.ability_upgrades.map((u) => u.ability | 0) : [];
+      const key = DC.keyAbility(ups, isTalent);
+      if (key) inc(a.ab, key);
+      inc(a.fv, p.hero_variant | 0);
+      for (const h2 of heroes) if (h2 && h2 !== h) inc(a.pr, h2);
+    }
+  }
+  saveHeroStats() {
+    const s = this.state, A = s.heroAgg || {};
+    const trim = (o, n) => Object.fromEntries(Object.entries(o).sort((x, y) => y[1][0] - x[1][0]).slice(0, n));
+    const heroes = {};
+    for (const [h, a] of Object.entries(A)) heroes[h] = { g: a.g, w: a.w, d: a.d, it: trim(a.it, 80), ab: trim(a.ab, 12), fv: a.fv, pr: trim(a.pr, 40) };
+    writeJSON(HERO_OUT, { generatedAt: Math.floor(Date.now() / 1000), od: s.odHeroes || null, odAt: s.odHeroesAt || 0, heroes });
+  }
+  save(cfg) {
+    this.saveHeroStats();
+    this.matches = DC.prune(this.matches, cfg.top);
+    this.ids = new Set(this.matches.map((m) => m.id));
+    this.state.seen = [...this.seen].slice(-50000);
+    writeJSON(this.matchesFile, this.matches);
+    writeJSON(this.stateFile, this.state);
+    writeJSON(this.namesFile, this.names);
+    const used = {};
+    for (const m of this.matches) for (const p of m.p) if (p.a && this.names[p.a]) used[p.a] = this.names[p.a];
+    const s = this.state;
+    writeJSON(OUT, {
+      meta: {
+        generatedAt: Math.floor(Date.now() / 1000),
+        modeStart: cfg.modeStart,
+        checked: s.checked, event: s.event, wins: s.wins, losses: s.losses,
+        odTotal: s.odTotal || 0, odWins: s.odWins || 0, odFast: s.odFast || 0, odAt: s.odAt || 0,
+        parsedCount: s.parsedCount || 0,
+        heroGames: s.heroGames, heroWins: s.heroWins,
+        lastMatchTime: s.lastMatchTime || 0,
+        scanning: !!cfg.steamApiKey,
+        scanTime: s.scanTime || 0,
+        backfillDone: !!s.backfillDone,
+        liveTime: (s.ranges || []).filter((r) => r.to == null).map((r) => r.t)[0] || 0,
+      },
+      names: used,
+      matches: this.matches,
+    });
+  }
+}
+
+// ---------------- HTTP ----------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// У Steam и OpenDota свои очереди: медленный ответ одного сервиса не тормозит другой.
+const NET = { steam: { last: 0, until: 0, ok: 0, e429: 0 }, od: { last: 0, until: 0, ok: 0, e429: 0 } };
+async function getJSON(url, cfg, tries = 6) {
+  const isSteam = url.startsWith('https://api.steampowered.com');
+  const q = isSteam ? NET.steam : NET.od;
+  for (let i = 0; i < tries; i++) {
+    // резервируем «слот» синхронно, чтобы параллельные потоки не стреляли разом
+    const delay = isSteam ? cfg.requestDelayMs : 1100;
+    const slot = Math.max(Date.now(), q.last + delay, q.until);
+    q.last = slot;
+    if (slot > Date.now()) await sleep(slot - Date.now());
+    try {
+      // без таймаута зависший ответ одного сервиса останавливал весь сбор
+      const r = await fetch(url, { headers: { 'User-Agent': 'dark-carnival-records/1.0' }, signal: AbortSignal.timeout(url.includes('/explorer') ? 90_000 : 40_000) });
+      if (r.status === 404) return null;
+      if (r.status === 429) {
+        q.e429++; q.streak = (q.streak || 0) + 1;
+        // сервис просит притормозить: все запросы к нему ждут паузу (тем дольше, чем чаще ругается), потом идут чуть реже
+        q.until = Date.now() + Math.min(60_000, (isSteam ? 10_000 : 30_000) * q.streak);
+        if (isSteam) cfg.requestDelayMs = Math.min(8000, Math.round(cfg.requestDelayMs * 1.3));
+        if (Date.now() - (q.lastLog || 0) > 60_000) {
+          q.lastLog = Date.now();
+          log(isSteam ? `Steam просит притормозить — пауза ${Math.round((q.until - Date.now()) / 1000)} сек, дальше запрос раз в ${(cfg.requestDelayMs / 1000).toFixed(1)} сек` : 'OpenDota просит притормозить — пауза');
+        }
+        throw new Error('HTTP 429');
+      }
+      if (r.status >= 500) throw new Error('HTTP ' + r.status);
+      if (r.status === 403 && isSteam) throw Object.assign(new Error('HTTP 403 — проверь Steam API ключ'), { fatal: true });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      q.ok++; q.streak = 0;
+      // всё хорошо — понемногу возвращаем скорость
+      if (isSteam && cfg.requestDelayMs > cfg.baseDelayMs) cfg.requestDelayMs = Math.max(cfg.baseDelayMs, Math.round(cfg.requestDelayMs * 0.97));
+      return await r.json();
+    } catch (e) {
+      if (e.fatal || i === tries - 1) throw e;
+      if (e.message !== 'HTTP 429') await sleep(3000 * (i + 1) ** 2);
+    }
+  }
+}
+const steamUrl = (cfg, method, params) =>
+  `${STEAM}/${method}/v1/?key=${encodeURIComponent(cfg.steamApiKey)}&` + new URLSearchParams(params);
+
+async function steamDetails(cfg, id) {
+  const j = await getJSON(steamUrl(cfg, 'GetMatchDetails', { match_id: id }), cfg);
+  const r = j && j.result;
+  return r && !r.error ? r : null;
+}
+async function steamSeq(cfg, seq, n = 100) {
+  const j = await getJSON(steamUrl(cfg, 'GetMatchHistoryBySequenceNum', { start_at_match_seq_num: seq, matches_requested: n }), cfg);
+  return (j && j.result && j.result.matches) || [];
+}
+async function opendotaMatch(id) {
+  return getJSON(`${OPENDOTA}/matches/${id}`, null, 3);
+}
+
+// ---------------- проходы ----------------
+const log = (...a) => console.log(new Date().toLocaleTimeString('ru-RU'), ...a);
+
+/** Быстрый проход: последние матчи режима game_mode=19 из истории Steam. */
+async function historyPass(cfg, store) {
+  let added = 0, startAt = '', pages = 0;
+  const known = store.state.historyMaxId || 0;
+  let newest = known;
+  while (pages++ < 5) {
+    const params = { game_mode: DC.EVENT_GAME_MODE, matches_requested: 100 };
+    if (startAt) params.start_at_match_id = startAt;
+    const j = await getJSON(steamUrl(cfg, 'GetMatchHistory', params), cfg, 2);
+    const list = (j && j.result && j.result.matches) || [];
+    if (!list.length) break;
+    let reachedKnown = false;
+    for (const h of list) {
+      newest = Math.max(newest, h.match_id);
+      if (h.match_id <= known) { reachedKnown = true; continue; }
+      if (store.seen.has(h.match_id) || h.start_time < cfg.modeStart) continue;
+      const d = await steamDetails(cfg, h.match_id);
+      if (d && store.consider(d, 'steam', cfg.modeStart)) added++;
+    }
+    if (reachedKnown || list.length < 100) break;
+    startAt = list[list.length - 1].match_id - 1;
+  }
+  store.state.historyMaxId = newest;
+  return added;
+}
+
+/** Найти match_seq_num, с которого начинаются матчи после выхода режима (бинарный поиск). */
+async function findStartSeq(cfg) {
+  const timeAt = async (seq) => {
+    const ms = await steamSeq(cfg, seq, 1);
+    return ms.length ? ms[0].start_time : Infinity;
+  };
+  let hi = cfg.seedSeq || SEED_SEQ, step = 5_000_000, lo = hi - step;
+  while ((await timeAt(lo)) >= cfg.modeStart) { hi = lo; step *= 2; lo = hi - step; }
+  while (hi - lo > 1000) {
+    const mid = Math.floor((lo + hi) / 2);
+    if ((await timeAt(mid)) < cfg.modeStart) lo = mid; else hi = mid;
+  }
+  log(`Начало режима найдено: match_seq_num ≈ ${lo}`);
+  return lo;
+}
+
+/**
+ * Полный проход: все матчи Dota подряд по match_seq_num — так не пропускается ни одна игра.
+ * История делится на участки, которые сканируются параллельно; последний участок «живой» —
+ * он начинается с недавних матчей и дальше следит за новыми играми.
+ */
+function setupRanges(cfg, store, start) {
+  const s = store.state;
+  const end = Math.max(cfg.seedSeq || SEED_SEQ, start + 1);
+  const k = Math.max(1, (cfg.workers || 6) - 1);
+  const step = Math.ceil((end - start) / k);
+  s.ranges = [];
+  for (let i = 0; i < k; i++) {
+    const from = start + i * step, to = Math.min(end, from + step);
+    if (from < to) s.ranges.push({ from, cur: from, to, t: 0 });
+  }
+  s.ranges.push({ from: end, cur: end, to: null, t: 0 });
+  log(`скан разбит на ${s.ranges.length} потоков`);
+}
+
+async function scanRange(cfg, store, r, deadline, stats) {
+  while (Date.now() < deadline && (r.to == null || r.cur < r.to)) {
+    const list = await steamSeq(cfg, r.cur, 100);
+    if (!list.length) return;
+    let last = null;
+    for (const m of list) {
+      if (r.to != null && m.match_seq_num >= r.to) { r.cur = r.to; break; }
+      store.state.checked++;
+      if (store.consider(m, 'steam', cfg.modeStart)) stats.added++;
+      if (m.game_mode === DC.EVENT_GAME_MODE) store.state.lastMatchTime = Math.max(store.state.lastMatchTime || 0, m.start_time);
+      r.cur = m.match_seq_num + 1;
+      last = m;
+    }
+    if (last) r.t = last.start_time;
+    if (Date.now() - stats.savedAt > 15_000) {
+      stats.savedAt = Date.now();
+      store.save(cfg);
+      log(`скан: ${store.state.checked.toLocaleString('ru-RU')} матчей, ивентовых ${store.state.event}, ` +
+        `участки: ${store.state.ranges.map((x) => (x.t ? new Date(x.t * 1000).toLocaleString('ru-RU', { day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '…')).join(' | ')}`);
+    }
+    // живой участок догнал настоящее время
+    if (r.to == null && list.length < 100 && last && last.start_time > Date.now() / 1000 - 3 * 3600) return;
+  }
+}
+
+async function sequencePass(cfg, store, deadline) {
+  const s = store.state;
+  if (!s.ranges) { setupRanges(cfg, store, s.seq || (await findStartSeq(cfg))); s.ffModeStart = cfg.modeStart; }
+  else await fastForward(cfg, store);
+  const stats = { added: 0, savedAt: Date.now() };
+  await Promise.all(s.ranges.map(async (r) => {
+    while (Date.now() < deadline) {
+      try { await scanRange(cfg, store, r, deadline, stats); return; } catch (e) {
+        if (e.fatal) throw e;
+        log('поток скана: ' + e.message + ' — жду и продолжаю');
+        await sleep(20_000);
+      }
+    }
+  }));
+  s.ranges = s.ranges.filter((r) => r.to == null || r.cur < r.to); // закрытые участки готовы
+  const open = s.ranges.filter((r) => r.to != null);
+  s.scanTime = open.length ? Math.min(...open.map((r) => r.t || 0)) : (s.ranges[0] && s.ranges[0].t) || 0;
+  s.backfillDone = open.length === 0;
+  return stats.added;
+}
+
+// ---------------- OpenDota: быстрый старт ----------------
+async function odSql(sql) {
+  const j = await getJSON(`${OPENDOTA}/explorer?sql=${encodeURIComponent(sql)}`, null, 3);
+  if (!j || j.err) throw new Error('OpenDota explorer: ' + ((j && j.err) || 'нет ответа'));
+  return j.rows || [];
+}
+
+/**
+ * OpenDota хранит список всех матчей режима (без статистики игроков).
+ * 1) Берём оттуда общее число забегов и побед для счётчиков на сайте.
+ * 2) Сразу подтягиваем самые быстрые победы (по каждому составу), чтобы рекорды скорости
+ *    были точными, не дожидаясь полного скана.
+ */
+async function opendotaPass(cfg, store) {
+  const s = store.state;
+  const base = `FROM public_matches WHERE game_mode=${DC.EVENT_GAME_MODE} AND start_time>=${cfg.modeStart}`;
+  if (Date.now() >= (s.odNextAt || 0) || s.odFast === undefined) {
+    s.odNextAt = Date.now() + 15 * 60_000;
+    try {
+      const [t] = await odSql(`SELECT count(*) AS total, count(*) FILTER (WHERE radiant_win AND duration>=${DC.MIN_DURATION}) AS wins, count(*) FILTER (WHERE radiant_win AND duration>=${DC.MIN_DURATION} AND duration<=${DC.MAX_DURATION}) AS fast ${base}`);
+      s.odTotal = Number(t.total) || 0; s.odWins = Number(t.wins) || 0; s.odFast = Number(t.fast) || 0; s.odAt = Math.floor(Date.now() / 1000);
+    } catch (e) { log('OpenDota: счётчики недоступны —', e.message); }
+  }
+  if (Date.now() - (s.odHeroesAt || 0) * 1000 > 30 * 60_000) {
+    try {
+      const rows = await odSql(`SELECT h AS hero, count(*) AS games, count(*) FILTER (WHERE radiant_win AND duration>=${DC.MIN_DURATION}) AS wins ${base.replace('FROM public_matches', 'FROM public_matches, unnest(radiant_team) AS h')} GROUP BY h ORDER BY games DESC`);
+      s.odHeroes = Object.fromEntries(rows.filter((r) => Number(r.hero) > 0 && Number(r.games) >= 200).map((r) => [r.hero, [Number(r.games), Number(r.wins)]]));
+      s.odHeroesAt = Math.floor(Date.now() / 1000);
+    } catch (e) { log('OpenDota: статистика героев недоступна —', e.message); }
+  }
+  // Кандидаты в рекорды по ВСЕМ забегам режима: самые быстрые и самые долгие (в долгих больше всего
+  // урона, крипов и золота), а также лучшие по каждому герою. Их подробно проверяем через Steam.
+  if (s.cand && s.cand.length && !Array.isArray(s.cand[0])) { s.cand = []; s.candAt = 0; }
+  if (s.candRule !== DC.MAX_DURATION) { s.cand = []; s.candDone = []; s.candAt = 0; s.candRule = DC.MAX_DURATION; }
+  if (Date.now() - (s.candAt || 0) < 20 * 60_000) return 0;
+  const wins = `${base} AND radiant_win AND duration>=${DC.MIN_DURATION} AND duration<=${DC.MAX_DURATION}`;
+  const perHero = (dir, n) => `SELECT match_id, match_seq_num FROM (SELECT match_id, match_seq_num, row_number() OVER (PARTITION BY h ORDER BY duration ${dir}) AS rn ${wins.replace('FROM public_matches', 'FROM public_matches, unnest(radiant_team) AS h')}) t WHERE rn<=${n}`;
+  const queries = [
+    `SELECT match_id, match_seq_num ${wins} ORDER BY duration ASC LIMIT 400`,
+    `SELECT match_id, match_seq_num ${wins} ORDER BY duration DESC LIMIT 400`,
+    perHero('ASC', 30),
+    perHero('DESC', 30),
+  ];
+  // очередь: [match_id, match_seq_num]; старый формат (только id) отбрасываем
+  const q = new Map((s.cand || []).filter(Array.isArray).map(([id, seq]) => [id, seq]));
+  const done = new Set(s.candDone || []);
+  const before = q.size;
+  for (const sql of queries) {
+    try {
+      for (const r of await odSql(sql)) {
+        const id = Number(r.match_id), seq = Number(r.match_seq_num);
+        if (seq && !store.ids.has(id) && !done.has(id)) q.set(id, seq);
+      }
+    } catch (e) { log('OpenDota: кандидаты в рекорды недоступны —', e.message); }
+  }
+  s.cand = [...q.entries()];
+  s.candAt = Date.now();
+  if (q.size > before) log(`кандидатов в рекорды к проверке: ${q.size} (+${q.size - before})`);
+  return 0;
+}
+
+/**
+ * Подробно проверить кандидатов в рекорды. Метод GetMatchDetails у Steam сейчас отвечает ошибкой 500,
+ * поэтому матч берём из ленты по его номеру (match_seq_num) — заодно приходят и соседние матчи.
+ */
+async function candidatePass(cfg, store, deadline) {
+  const s = store.state;
+  let added = 0, n = 0;
+  s.candDone = s.candDone || [];
+  while (s.cand && s.cand.length && Date.now() < deadline) {
+    const [id, seq] = s.cand[0];
+    if (store.ids.has(id) || store.seen.has(id)) { s.cand.shift(); continue; }
+    let list;
+    try { list = await steamSeq(cfg, seq, 10); } catch (e) { log('кандидаты: Steam недоступен —', e.message); break; }
+    s.cand.shift();
+    s.candDone.push(id);
+    if (s.candDone.length > 20000) s.candDone = s.candDone.slice(-20000);
+    n++;
+    for (const m of list) {
+      if (Number(m.match_id) === id) { if (store.consider(m, 'steam', cfg.modeStart, { candidate: true })) added++; }
+      else { s.checked++; if (store.consider(m, 'steam', cfg.modeStart)) added++; }   // соседние матчи — обычная статистика
+    }
+    if (n % 20 === 0) { store.save(cfg); log(`кандидаты в рекорды: проверено ${n}, осталось ${s.cand.length}`); }
+  }
+  return added;
+}
+
+/** Если режим вышел позже начала скана — перепрыгиваем пустую часть истории. */
+async function fastForward(cfg, store) {
+  const s = store.state;
+  if (s.ffModeStart === cfg.modeStart || !s.ranges) return;
+  const S = await findStartSeq(cfg);
+  for (const r of s.ranges) {
+    if (r.to != null && r.to <= S) r.cur = r.to;      // участок целиком до выхода режима
+    else if (r.cur < S) r.cur = S;
+  }
+  s.ranges = s.ranges.filter((r) => r.to == null || r.cur < r.to);
+  s.ffModeStart = cfg.modeStart;
+  log('пропущена история до выхода режима');
+}
+
+// ---------------- разбор записей матчей (урон как в игре) ----------------
+/**
+ * Урон, урон по боссам, хил и «Damage Taken» есть только в записи матча.
+ * Просим OpenDota разобрать записи самых сильных забегов (по добиваниям и GPM — они сильно
+ * связаны с уроном) и забираем результат. Бесплатный лимит OpenDota небольшой,
+ * поэтому не больше cfg.parsePerHour записей в час.
+ */
+function parsePriority(m) {
+  const lh = m.p.reduce((a, p) => a + p.lh, 0), mx = Math.max(...m.p.map((p) => p.lh));
+  const gpm = m.p.reduce((a, p) => a + p.gpm, 0);
+  return (m.src === 'opendota' ? 1e7 : 0) + lh + mx * 2 + gpm / 2 + (m.p.length === 4 ? 0 : 3000) - m.d / 10;
+}
+
+async function parsePass(cfg, store) {
+  const s = store.state;
+  const P = (s.parse = s.parse || { pending: {}, hour: 0, count: 0 });
+  const now = Date.now();
+  let got = 0;
+  const byId = new Map(store.matches.map((m) => [m.id, m]));
+  const take = (m, raw) => {
+    if (!DC.attachParsed(m, raw, heroShort)) return false;
+    for (const p of raw.players || []) if (p.account_id && p.personaname) store.names[p.account_id] = p.personaname;
+    got++;
+    return true;
+  };
+  // 1) забрать готовые
+  for (const [idStr, at] of Object.entries(P.pending)) {
+    const m = byId.get(Number(idStr));
+    if (!m) { delete P.pending[idStr]; continue; }
+    if (now - at < 60_000) continue;
+    const raw = await getJSON(`${OPENDOTA}/matches/${idStr}`, null, 2).catch(() => null);
+    if (raw && take(m, raw)) delete P.pending[idStr];
+    else if (now - at > 25 * 60_000) { m.px = -1; delete P.pending[idStr]; } // запись недоступна
+  }
+  // 2) запросить новые в пределах лимита
+  if (now - P.hour > 3600_000) { P.hour = now; P.count = 0; }
+  const room = Math.min(cfg.parsePerHour - P.count, 6 - Object.keys(P.pending).length);
+  if (room > 0) {
+    const cand = store.matches.filter((m) => m.px === undefined && !P.pending[m.id]).sort((a, b) => parsePriority(b) - parsePriority(a));
+    for (const m of cand.slice(0, room)) {
+      P.count++;
+      const raw = await getJSON(`${OPENDOTA}/matches/${m.id}`, null, 2).catch(() => null);
+      if (raw && take(m, raw)) continue; // уже разобран кем-то
+      const r = await fetch(`${OPENDOTA}/request/${m.id}`, { method: 'POST', signal: AbortSignal.timeout(30_000) }).catch(() => null);
+      if (r && r.ok) P.pending[m.id] = Date.now(); else m.px = -1;
+    }
+  }
+  s.parsedCount = store.matches.filter((m) => m.px === 1 || m.px === 0).length;
+  if (got) log(`записи матчей: разобрано +${got}, всего с уроном ${s.parsedCount}`);
+  return got;
+}
+
+/** Подтянуть ники игроков через Steam. */
+async function resolveNames(cfg, store) {
+  const need = new Set();
+  for (const m of store.matches) for (const p of m.p) if (p.a && !store.names[p.a]) need.add(p.a);
+  const ids = [...need];
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100).map((a) => (BigInt(a) + 76561197960265728n).toString());
+    const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=${encodeURIComponent(cfg.steamApiKey)}&steamids=${chunk.join(',')}`;
+    const j = await getJSON(url, cfg).catch(() => null);
+    for (const pl of (j && j.response && j.response.players) || []) {
+      store.names[Number(BigInt(pl.steamid) - 76561197960265728n)] = pl.personaname;
+    }
+  }
+}
+
+/** Добавить матч по ID (Steam, если есть ключ, иначе OpenDota). */
+async function addMatch(cfg, store, id) {
+  id = Number(String(id).replace(/\D/g, ''));
+  if (!id) return { ok: false, reason: 'Некорректный ID матча' };
+  if (store.ids.has(id)) return { ok: true, already: true, reason: 'Матч уже в рекордах' };
+  let raw = null, src = '';
+  if (!raw) {
+    raw = await opendotaMatch(id).catch(() => null); src = 'opendota';
+    if (!raw || raw.error) {
+      // попросим OpenDota подтянуть матч из Steam
+      await fetch(`${OPENDOTA}/request/${id}`, { method: 'POST' }).catch(() => {});
+      return { ok: false, reason: 'Матч пока не найден. Попросили OpenDota загрузить его — попробуй через 1–2 минуты.' };
+    }
+  }
+  if (!DC.isEventMatch(raw, cfg.modeStart)) return { ok: false, reason: 'Это не матч Midway of Madness (Тёмный карнавал)' };
+  if (!raw.radiant_win) { store.consider(raw, src, cfg.modeStart); return { ok: false, reason: 'Матч проигран — в рекорды идут только победы' }; }
+  if (!DC.isCompleted(raw)) { store.consider(raw, src, cfg.modeStart); return { ok: false, reason: 'Забег закончился досрочно — в рекорды идут только пройденные до конца' }; }
+  if (!DC.isRecordRun(raw)) { store.consider(raw, src, cfg.modeStart); return { ok: false, reason: 'Забег длился дольше 40 минут — в рекорды идут только пройденные за 40 минут' }; }
+  store.consider(raw, src, cfg.modeStart);
+  const added = store.matches.find((m) => m.id === id);
+  if (added && added.px === undefined) {
+    const od = src === 'opendota' ? raw : await opendotaMatch(id).catch(() => null);
+    if (od && DC.attachParsed(added, od, heroShort)) { /* урон из записи уже есть */ }
+    else fetch(`${OPENDOTA}/request/${id}`, { method: 'POST' }).then(() => { (store.state.parse = store.state.parse || { pending: {}, hour: 0, count: 0 }).pending[id] = Date.now(); }).catch(() => {});
+  }
+  if (cfg.steamApiKey) await resolveNames(cfg, store).catch(() => {});
+  store.save(cfg);
+  const kept = store.ids.has(id);
+  return { ok: true, kept, reason: kept ? 'Матч добавлен в рекорды!' : 'Победа засчитана, но до топ-20 не дотянула' };
+}
+
+async function runOnce(cfg, store, minutes) {
+  const deadline = Date.now() + minutes * 60_000;
+  if (!cfg.steamApiKey) {
+    log('Нет Steam API ключа (config.json → steamApiKey). Автосбор выключен, работает только ручное добавление матчей.');
+    store.save(cfg);
+    return;
+  }
+  let a = 0, b = 0;
+  // OpenDota (счётчики, самые быстрые победы, разбор записей) идёт параллельно с основным сканом Steam.
+  // Отдельный запрос «свежих матчей режима» больше не нужен — их ловит живой поток скана.
+  // OpenDota (счётчики, список кандидатов, разбор записей) работает параллельно и не задерживает Steam
+  const side = (async () => {
+    try { a += await opendotaPass(cfg, store); } catch (e) { log('OpenDota: ошибка —', e.message); }
+    try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
+  })();
+  const main = (async () => {
+    const until = Math.max(deadline, Date.now() + minutes * 60_000);
+    try { b += await candidatePass(cfg, store, until); } catch (e) { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }
+    if (Date.now() < until && !(store.state.cand && store.state.cand.length)) {
+      try { b += await sequencePass(cfg, store, until); } catch (e) { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }
+    }
+  })();
+  await Promise.all([side, main]);
+  await resolveNames(cfg, store).catch((e) => log('ники: ошибка —', e.message));
+  store.save(cfg);
+  const behind = !store.state.backfillDone || (store.state.scanTime || 0) < Date.now() / 1000 - 3600;
+  log(`готово: +${a + b} побед, в рекордах ${store.matches.length}, кандидатов осталось ${(store.state.cand || []).length}` +
+    (behind && store.state.scanTime ? ` (скан догоняет: ${new Date(store.state.scanTime * 1000).toLocaleString('ru-RU')})` : ''));
+  return { behind };
+}
+
+module.exports = { loadConfig, Store, runOnce, addMatch, NET };
+
+if (require.main === module) {
+  (async () => {
+    const cfg = loadConfig();
+    const store = new Store();
+    const args = process.argv.slice(2);
+    if (args[0] === 'rebuild') { store.save(cfg); return log('records.json пересобран'); }
+    if (args[0] === 'add') {
+      for (const id of args.slice(1)) log(id, '→', (await addMatch(cfg, store, id)).reason);
+      return;
+    }
+    const mi = args.indexOf('--minutes');
+    const minutes = mi >= 0 ? Number(args[mi + 1]) : 15;
+    if (args.includes('--loop')) {
+      for (;;) {
+        const r = await runOnce(cfg, store, minutes).catch((e) => log('ошибка:', e.message));
+        await sleep(r && r.behind ? 3000 : cfg.loopPauseMinutes * 60_000);
+      }
+    } else await runOnce(cfg, store, minutes);
+  })().catch((e) => { console.error(e); process.exit(1); });
+}

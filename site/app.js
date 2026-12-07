@@ -372,23 +372,23 @@
     return null;
   }
 
-  function toRun(x, acc) {
+  function toRun(x, acc, dfMap) {
     const mates = x.heroes ? Object.values(x.heroes).filter((h) => h && h.hero_id) : [];
-    const radiant = (x.player_slot | 0) < 128;
-    const won = !!x.radiant_win === radiant;
     const db = DATA.matches.find((m) => m.id === x.match_id);
-    const r = {
-      id: x.match_id, t: x.start_time | 0, h: x.hero_id, d: x.duration | 0, won,
-      completed: won && (x.duration | 0) >= DC.MIN_DURATION && (x.level | 0) >= DC.MIN_LEVEL,
-      party: mates.length || 4, lh: x.last_hits | 0, gpm: x.gold_per_min | 0, xpm: x.xp_per_min | 0,
-      hl: x.hero_healing | 0, de: x.deaths | 0, lv: x.level | 0,
+    const df = (dfMap && dfMap[x.match_id]) || (db && db.df >= 1 ? db.df : undefined);
+    const r = Object.assign(DC.odRun(x), {
+      party: mates.length || 4,
       it: [x.item_0, x.item_1, x.item_2, x.item_3, x.item_4, x.item_5].map((v) => v | 0), nt: x.item_neutral | 0,
       mates: mates.map((h) => h.account_id).filter((a) => a && a !== acc && a !== 4294967295),
-      df: db && db.df >= 1 ? db.df : undefined,
-    };
+      df,
+    });
     r.sc = DC.scoreRun(r, HS);
+    r.mm = DC.mmrRun(r, HS);
     return r;
   }
+  // известная сложность матчей (собирает сборщик) — нужна для MMR в кабинете
+  let DIFF = null;
+  const loadDiff = () => (DIFF = DIFF || getJSON('data/diff.json').catch(() => ({})));
 
   // последняя удачная загрузка игрока хранится в браузере: если OpenDota откажет, покажем её
   const cacheGet = (id) => { try { return JSON.parse(localStorage.getItem('dc_p_' + id) || 'null'); } catch { return null; } };
@@ -420,7 +420,8 @@
       if (!c) throw e;
       prof = c.prof; list = c.list; stale = c.at; why = e;
     }
-    const runs = (Array.isArray(list) ? list : []).filter((x) => (x.start_time | 0) >= DC.MODE_START).map((x) => toRun(x, id)).sort((a, b) => b.t - a.t);
+    const dfMap = await loadDiff();
+    const runs = (Array.isArray(list) ? list : []).filter((x) => (x.start_time | 0) >= DC.MODE_START).map((x) => toRun(x, id, dfMap)).sort((a, b) => b.t - a.t);
     const P = { id, prof: prof && prof.profile, runs, at: Date.now(), stale, why };
     PCACHE.set(id, P);
     return P;
@@ -525,7 +526,7 @@
           <div class="rk-num"><b>${num(R.r)}</b> MMR</div>
           ${R.next ? `<div class="rk-bar"><i style="width:${Math.round(R.prog * 100)}%"></i></div><p class="muted">До ранга «${esc(R.nextName)}» — ${num(R.next - R.r)} MMR.</p>` : '<p class="muted">Высший ранг режима — дальше MMR растёт без предела.</p>'}
           ${mmrSpark(runs)}
-          ${lbLine}<p class="mini-note">Каждый забег даёт (оценка − 550) / 10 MMR: «Овации» — около +30, провал — до −50. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
+          ${lbLine}<p class="mini-note">Победа: сложность + скорость + лучший показатель на герое. Поражение −40. Учтено забегов: ${R.n}. <a href="#/rank">Как считается</a></p></div></div>`;
 
     const best = done.length ? Math.min(...done.map((r) => r.d)) : 0;
     const avgSc = scored.length ? Math.round(scored.reduce((a, r) => a + r.sc.score, 0) / scored.length) : 0;
@@ -554,7 +555,7 @@
 
     // лучшие забеги
     const top = [...runs].sort((a, b) => (b.sc ? b.sc.score : -1) - (a.sc ? a.sc.score : -1) || b.completed - a.completed || a.d - b.d).slice(0, 6);
-    const bestRuns = `<h2 class="sec-title">Лучшие забеги</h2><div class="runcards">${top.map((r) => `<a class="runcard" href="#/match/${r.id}">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${r.completed ? 'пройден за ' + DC.fmtTime(r.d) : 'не пройден'}${r.df ? ', ' + DC.diffName(r.df) : ''}</span><span>${dateOf(r.t)}</span></div><div class="rc-sc">${gradeChip(r.sc)}${r.sc ? `<small>${r.sc.score} · ${mmrTxt(DC.runMmr(r))} MMR</small>` : ''}</div></a>`).join('')}</div>`;
+    const bestRuns = `<h2 class="sec-title">Лучшие забеги</h2><div class="runcards">${top.map((r) => `<a class="runcard" href="#/match/${r.id}">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${r.completed ? 'пройден за ' + DC.fmtTime(r.d) : 'не пройден'}${r.df ? ', ' + DC.diffName(r.df) : ''}</span><span>${dateOf(r.t)}</span></div><div class="rc-sc">${gradeChip(r.sc)}${r.sc ? `<small title="${esc(DC.mmrWhy(r.mm))}">${mmrTxt(DC.runMmr(r))} MMR</small>` : ''}</div></a>`).join('')}</div>`;
 
     // герои
     const hs = {};
@@ -598,7 +599,7 @@
     }
 
     // все забеги
-    const listRows = (arr) => arr.map((r) => `<tr class="clk" data-href="#/match/${r.id}"><td>${dateOf(r.t)}</td><td><span class="solo">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${partyLbl(r.party)}</span></div></span></td><td class="${r.completed ? 'ok' : 'bad'}">${r.completed ? 'пройден' : r.won ? 'досрочно' : 'не пройден'}</td><td>${DC.fmtTime(r.d)}</td><td>${r.de}</td><td>${num(r.lh)}</td><td>${gradeChip(r.sc)}${r.sc ? ` <small class="muted">${r.sc.score}</small>` : ''}</td><td class="${DC.runMmr(r) > 0 ? 'ok' : DC.runMmr(r) < 0 ? 'bad' : ''}">${mmrTxt(DC.runMmr(r))}</td></tr>`).join('');
+    const listRows = (arr) => arr.map((r) => `<tr class="clk" data-href="#/match/${r.id}"><td>${dateOf(r.t)}</td><td><span class="solo">${heroImg(r.h)}<div><b>${esc(heroName(r.h))}</b><span>${partyLbl(r.party)}</span></div></span></td><td class="${r.completed ? 'ok' : 'bad'}">${r.completed ? 'пройден' : r.won ? 'досрочно' : 'не пройден'}</td><td>${DC.fmtTime(r.d)}</td><td>${r.de}</td><td>${num(r.lh)}</td><td>${gradeChip(r.sc)}${r.sc ? ` <small class="muted">${r.sc.score}</small>` : ''}</td><td class="${DC.runMmr(r) > 0 ? 'ok' : DC.runMmr(r) < 0 ? 'bad' : ''}" title="${esc(DC.mmrWhy(r.mm))}">${mmrTxt(DC.runMmr(r))}</td></tr>`).join('');
     const allRuns = `<h2 class="sec-title">Все забеги</h2><div class="scroll"><table class="tbl runs"><thead><tr><th>Дата</th><th>Герой</th><th>Итог</th><th>Время</th><th>Смерти</th><th>Крипы</th><th>Оценка</th><th>MMR</th></tr></thead><tbody id="runbody">${listRows(runs.slice(0, 25))}</tbody></table></div>${runs.length > 25 ? `<p><button class="btn ghost" id="morebtn">Показать все ${runs.length}</button></p>` : ''}`;
 
     main.innerHTML = `<div class="wrap page">${head}${rank}${ledger}${skills}${bestRuns}${heroesTbl}${items}${matesHtml}${recHtml}${achHtml}${allRuns}
@@ -655,11 +656,11 @@
         <td>${mid ? `<a class="lb-best" href="#/match/${mid}" title="Лучший забег">${heroImg(bh)}<span>${DC.fmtTime(bd)}</span></a>` : '—'}</td></tr>`;
     };
     const head = `<h1 class="me-h1">Таблица лидеров</h1>
-      <p class="lead">Топ-${num(1000)} игроков сайта по MMR Балагана — у кого больше всех, тот первый. MMR есть у каждого, кто прошёл калибровку (5 забегов) с открытой историей матчей, и у него нет верхнего предела.</p>
+      <p class="lead">Топ-${num(1000)} игроков сайта по MMR Балагана — у кого больше всех, тот первый. MMR считается от ${num(DC.MMR_START)} по всем играм события, точно так же, как в личном кабинете, и у него нет верхнего предела.</p>
       <div class="ledger me-ledger"><div><b>${num(lb.rated || 0)}</b><span>игроков с MMR</span></div>
         <div><b>${lb.cutoff ? num(lb.cutoff) : '—'}</b><span>MMR для входа в топ-1000</span></div>
         <div><b>${lb.generatedAt ? dateOf(lb.generatedAt) : '—'}</b><span>обновлено</span></div></div>
-      ${lb.redo > 0 ? `<p class="mini-note">Сайт пересчитывает MMR по уже собранной истории события — осталось около ${Math.max(1, Math.round(lb.redo * 100))}%. Пока пересчёт идёт, MMR и места в таблице будут расти и меняться.</p>` : ''}
+      <p class="mini-note">Таблица пополняется: сайт пересчитывает игроков по полной истории партиями, начиная с самых сильных, — уже проверено ${num(lb.checked || 0)}. Свой MMR можно увидеть сразу в <a href="#/me">личном кабинете</a>.</p>
       <div class="lb-tools"><input class="inp" id="lbfind" placeholder="Найти игрока в таблице по нику">
         ${me ? (lb.pos.get(me) ? `<a class="btn ghost" href="#/top?find=${me}">Моё место: #${lb.pos.get(me)}</a>` : '<span class="muted">Вас пока нет в топ-1000</span>') : '<a class="btn ghost" href="#/me">Войти в кабинет</a>'}</div>`;
     if (!rows.length) {
@@ -669,7 +670,7 @@
     const table = (list) => `<div class="scroll"><table class="tbl runs lb"><thead><tr><th>#</th><th>Игрок</th><th>Ранг</th><th>MMR</th><th>Забегов</th><th>Лучшее время</th><th>Лучший забег</th></tr></thead><tbody>${list}</tbody></table></div>`;
     const pager = pages > 1 ? `<div class="lb-pages">${Array.from({ length: pages }, (_, i) => `<a class="${i + 1 === page ? 'on' : ''}" href="#/top?page=${i + 1}">${i * per + 1}–${Math.min(rows.length, (i + 1) * per)}</a>`).join('')}</div>` : '';
     main.innerHTML = `<div class="wrap page">${head}<div id="lbbody">${table(rows.slice((page - 1) * per, page * per).map((r, k) => rowHtml(r, (page - 1) * per + k)).join(''))}${pager}</div>
-      <p class="note">MMR в таблице считается по забегам, которые просмотрел сборщик, и обновляется примерно раз в 25 минут. Пока сборщик догоняет историю события, у некоторых игроков MMR в таблице может отличаться от MMR в личном кабинете.</p></div>`;
+      <p class="note">MMR игроков из топа пересчитывается после новых игр и не реже чем раз в 12 часов, таблица обновляется примерно раз в 25 минут. В кабинете MMR всегда свежий, поэтому между пересчётами он может быть чуть выше или ниже, чем в таблице.</p></div>`;
     const bind = () => main.querySelectorAll('tr.clk').forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) go(tr.dataset.href); }));
     bind();
     if (find) { const tr = main.querySelector('tr.me'); if (tr) tr.scrollIntoView({ block: 'center' }); }
@@ -685,19 +686,26 @@
   function viewRankInfo(main) {
     const tiers = DC.RANK_TIERS.map((t, i) => `<div class="tierrow">${emblem(i, i + 1 < DC.RANK_TIERS.length ? 2 : 0, 56)}<div><b>${esc(t.n)}</b><span>${i + 1 < DC.RANK_TIERS.length ? `${num(t.r)}–${num(DC.RANK_TIERS[i + 1].r - 1)} MMR` : `от ${num(t.r)} MMR, без предела`}</span></div></div>`).join('');
     const grades = DC.GRADES.map((g, i) => `<div class="gradeinfo">${gradeChip({ score: g.s, grade: g })}<span>${i ? `${g.s}–${DC.GRADES[i - 1].s - 1}` : `${g.s}–1000`}</span></div>`).join('');
+    const diffs = DC.DIFFS.map(([v, n]) => `${esc(n)} +${DC.mmrDiffPts(v)}`).join(', ');
+    const fast = DC.MMR_FAST / 60;
     main.innerHTML = `<div class="wrap page rankinfo"><a class="back" href="#/me">‹ В кабинет</a>
-      <h1 class="me-h1">Как считается ранг Балагана</h1>
-      <p class="lead">Каждый забег получает оценку от 0 до 1000, а оценка меняет ваш MMR Балагана. Ранг зависит от MMR: от того, как вы играете на своих героях, как быстро проходите карнавал и насколько чисто это делаете.</p>
-      <h2 class="sec-title">Оценка забега</h2>
+      <h1 class="me-h1">Как считается MMR Балагана</h1>
+      <p class="lead">Все начинают с ${num(DC.MMR_START)} MMR, дальше он считается по всем вашим играм события. Верхнего предела нет: у кого больше всех — тот первый в <a href="#/top">таблице лидеров</a>.</p>
+      <h2 class="sec-title">За победу</h2>
       <div class="formula">
-        <div><b>55% — вклад</b><p>Ваши показатели сравниваются со средними по <em>тому же герою</em> во всех пройденных забегах: крипы в минуту (28%), смерти за 10 минут (28%, чем меньше — тем лучше), золото в минуту (18%), лечение в минуту (16%) и опыт в минуту (10%). Лечение весит столько, насколько герой лекарь: у Dazzle оно важно, у Sniper почти не учитывается.</p></div>
-        <div><b>30% — результат</b><p>Пройденный забег сразу даёт треть этой части, остальное — за скорость: насколько ваше прохождение быстрее других забегов тем же составом. Непройденный забег оценивается только по вкладу и не выше 400.</p></div>
-        <div><b>15% — шоу</b><p>Половина — за забег без единой смерти, половина — за сложность: от Клоуна до Короля кукол и выше. Если сложность неизвестна, засчитывается средняя.</p></div>
+        <div><b>Сложность</b><p>${diffs}. Пока сложность матча неизвестна, победа считается как Шут (+${DC.mmrDiffPts(0)}); когда сайт её узнает, MMR поправится сам.</p></div>
+        <div><b>Скорость</b><p>+${DC.MMR_FAST_PER_MIN} за каждую минуту быстрее ${fast}:00. Прохождение за 23:00 даёт +${DC.MMR_FAST_PER_MIN * (fast - 23)}, за 20:00 — +${DC.MMR_FAST_PER_MIN * (fast - 20)}.</p></div>
+        <div><b>Лучший показатель</b><p>Ваша игра сравнивается со средним по <em>тому же герою</em>: крипы, золото и опыт в минуту, лечение в минуту. За каждые +50% к среднему — +10, но не больше +${DC.MMR_STAT_MAX}. Засчитывается только один, самый сильный показатель, а лечение — вдвое меньше (до +${DC.MMR_STAT_MAX / 2}).</p></div>
       </div>
-      <h2 class="sec-title">Оценки</h2><div class="grades">${grades}</div>
-      <h2 class="sec-title">MMR и ранги</h2>
-      <p>Все начинают с ${num(DC.MMR_START)} MMR. Каждый забег меняет MMR на (оценка − ${DC.MMR_BASE}) / 10: «Овации» дают около +30, средний забег — около нуля, провал — от −15 до −50. Верхнего предела нет — чем больше сильных забегов, тем выше MMR. Забеги короче 5 минут (вылеты и перезапуски) не считаются. Первые ${DC.MMR_CALIB} забегов — калибровка, после неё открывается ранг. Внутри каждого ранга три ступени — I, II и III. В <a href="#/top">таблице лидеров</a> — 1000 игроков с самым высоким MMR.</p>
-      <div class="tiers">${tiers}</div></div>`;
+      <p>Пример: победа на Шуте за 23:00, крипов вдвое больше среднего на этом герое — +20 за сложность, +${DC.MMR_FAST_PER_MIN * (fast - 23)} за скорость и +20 за крипы, всего +${20 + DC.MMR_FAST_PER_MIN * (fast - 23) + 20} MMR.</p>
+      <h2 class="sec-title">За поражение</h2>
+      <p>−${Math.abs(DC.MMR_LOSS)} MMR. Забеги короче 5 минут (вылеты и перезапуски) не считаются вовсе.</p>
+      <h2 class="sec-title">Ранги</h2>
+      <p>Первые ${DC.MMR_CALIB} забегов — калибровка, после неё открывается ранг. Внутри каждого ранга три ступени — I, II и III.</p>
+      <div class="tiers">${tiers}</div>
+      <h2 class="sec-title">Оценка забега</h2>
+      <p>Отдельно от MMR каждый забег получает оценку от 0 до 1000 — она показывает, насколько хорошо вы сыграли, и на MMR не влияет. Оценка складывается из вклада по сравнению со средним на герое (55%: крипы, смерти, золото, лечение, опыт), результата и скорости (30%) и чистоты игры — без смертей и на высокой сложности (15%).</p>
+      <div class="grades">${grades}</div></div>`;
   }
 
   // ================= ГЕРОИ =================

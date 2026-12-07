@@ -22,7 +22,10 @@ const SEED_SEQ = 7656120194; // seq матча 9120044737 (5 дек 2026) — о
 const HERO_OUT = path.join(ROOT, 'site', 'data', 'hero_stats.json');
 const LB_OUT = path.join(ROOT, 'site', 'data', 'leaderboard.json');
 const LB_TOP = 1000;          // сколько игроков в таблице лидеров
-const LB_BEST_FROM = 2400;    // лучший забег запоминаем у игроков от этого MMR (остальным в топ пока далеко)
+const DIFF_OUT = path.join(ROOT, 'site', 'data', 'diff.json');   // известная сложность матчей — для кабинета
+const LB_OD_PER_RUN = 150;     // сколько игроков за запуск пересчитывать по полной истории на OpenDota
+const LB_REFRESH_S = 12 * 3600; // игроков из топа перепроверяем не реже, чем раз в 12 часов
+const OD_PROJ = ['hero_id', 'duration', 'radiant_win', 'player_slot', 'start_time', 'deaths', 'gold_per_min', 'xp_per_min', 'last_hits', 'hero_healing', 'level'];
 const readSiteData = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, 'site', 'data', f), 'utf8'));
 const HEROES = readSiteData('heroes.json');
 const ITEMS = readSiteData('items.json');
@@ -87,8 +90,9 @@ class Store {
     try { fs.unlinkSync(path.join(DATA, 'lb.json')); } catch { /* старой таблицы уже нет */ }
     this.lbFile = path.join(DATA, 'mmr.json.gz');
     this.lb = readGz(this.lbFile, { p: {}, av: {} });   // MMR Балагана: игрок → [сумма изменений, забегов, пройдено, лучшее время, лучший забег]
-    // MMR считается сканом ровно по одному разу на матч; данные другой версии подсчёта начинаем заново вместе с пересмотром истории
-    if (this.lb.v !== 2) { this.lb = { p: {}, av: this.lb.av || {}, v: 2 }; delete this.state.mmrRedo; }
+    // v3: точный MMR каждого игрока — по всей его истории на OpenDota (x), примерный по скану (p) — только чтобы выбрать, кого проверить
+    if (this.lb.v !== 3) this.lb = { v: 3, p: {}, x: {}, dirty: {}, dfm: {}, av: this.lb.av || {} };
+    delete this.state.mmrRedo;
     this.lbSavedAt = Date.now();
     this.matches = this.matches.filter(DC.isRecordRunCompact);
     this.ids = new Set(this.matches.map((m) => m.id));
@@ -179,45 +183,61 @@ class Store {
     this._hsAt = Date.now();
     return this._hs;
   }
-  /**
-   * MMR Балагана: каждый забег игрока с открытым профилем меняет его MMR на (оценка − 550) / 10.
-   * Сумма не зависит от порядка забегов, поэтому неважно, в каком порядке сборщик видит матчи.
-   */
+  /** Скан: примерный MMR по просмотренным матчам — по нему выбираем, кого первым пересчитать по полной истории. */
   lbAdd(raw, done) {
     const dur = raw.duration | 0;
     if (dur < DC.MMR_MIN_DUR) return;
-    const HS = this.rankHS();
-    const L = this.lb.p;
-    const party = raw.players.filter((p) => p.hero_id).length;
+    const HS = this.rankHS(), L = this.lb.p, X = this.lb.x, t = raw.start_time | 0;
     for (const p of raw.players) {
       const a = p.account_id;
       if (!a || a === 4294967295 || !p.hero_id) continue;
-      const sc = DC.scoreRun({ h: p.hero_id, d: dur, completed: done, party, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing, de: p.deaths }, HS);
-      if (!sc) continue;
-      const e = L[a] || (L[a] = [0, 0, 0, 0]);
-      e[0] += DC.mmrDelta(sc.score);
-      e[1]++;
-      if (done) { e[2]++; if (!e[3] || dur < e[3]) e[3] = dur; }
-      if (DC.MMR_START + e[0] >= LB_BEST_FROM && (!e[4] || sc.score > e[4][3])) e[4] = [Number(raw.match_id), p.hero_id, dur, sc.score];
+      const won = !!raw.radiant_win === ((p.player_slot | 0) < 128);
+      const mm = DC.mmrRun({ h: p.hero_id, d: dur, won, completed: won && done, lh: p.last_hits, gpm: p.gold_per_min, xpm: p.xp_per_min, hl: p.hero_healing }, HS);
+      if (!mm) continue;
+      const e = L[a] || (L[a] = [0, 0]);
+      e[0] += mm.v; e[1]++;
+      if (X[a] && t > X[a][9]) this.lb.dirty[a] = 1;   // сыграл после последней проверки — пересчитаем
     }
+  }
+  /**
+   * Поправки за сложность, которая стала известна уже ПОСЛЕ пересчёта игрока (тогда победа посчиталась как Шут).
+   * Запись dfm: [сложность, время матча, когда узнали, игроки…]. При следующем пересчёте сложность учтётся сразу.
+   */
+  mmrDiffAdj() {
+    const X = this.lb.x, adj = {}, ud = DC.mmrDiffPts(0);
+    for (const e of Object.values(this.lb.dfm)) {
+      const d = DC.mmrDiffPts(e[0]) - ud;
+      if (!d) continue;
+      for (let i = 3; i < e.length; i++) { const x = X[e[i]]; if (x && x[8] < e[2] && x[9] >= e[1]) adj[e[i]] = (adj[e[i]] || 0) + d; }
+    }
+    return adj;
+  }
+  /** Строки таблицы: [игрок, MMR, забегов, побед, лучшее время, id лучшего забега, герой, время, +MMR за него]. */
+  mmrRows() {
+    const X = this.lb.x, adj = this.mmrDiffAdj(), rows = [];
+    for (const [a, e] of Object.entries(X)) {
+      if (e[1] < DC.MMR_CALIB) continue;
+      rows.push([Number(a), Math.max(0, DC.MMR_START + e[0] + (adj[a] || 0)), e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+    }
+    return rows.sort((x, y) => y[1] - x[1] || y[2] - x[2]);
   }
   /** Таблица лидеров: топ-1000 по MMR среди игроков, прошедших калибровку (5+ забегов). */
   saveLeaderboard() {
-    const L = this.lb.p, rows = [];
-    for (const [a, e] of Object.entries(L)) {
-      if (e[1] < DC.MMR_CALIB) continue;
-      rows.push([Number(a), Math.max(0, DC.MMR_START + e[0]), e[1], e[2], e[3], ...(e[4] || [0, 0, 0, 0])]);
-    }
-    rows.sort((x, y) => y[1] - x[1] || y[2] - x[2]);
-    const top = rows.slice(0, LB_TOP);
+    const rows = this.mmrRows(), top = rows.slice(0, LB_TOP);
     const names = {}, av = {};
     for (const r of top) { if (this.names[r[0]]) names[r[0]] = this.names[r[0]]; if (this.lb.av[r[0]]) av[r[0]] = this.lb.av[r[0]]; }
     writeGz(this.lbFile, this.lb);
-    writeJSON(LB_OUT, { generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, tracked: Object.keys(L).length, cutoff: rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0, redo: mmrRedoLeft(this.state), rows: top, names, av });
+    writeJSON(DIFF_OUT, Object.fromEntries(Object.entries(this.lb.dfm).map(([id, e]) => [id, e[0]])));
+    writeJSON(LB_OUT, {
+      generatedAt: Math.floor(Date.now() / 1000), rated: rows.length, checked: Object.keys(this.lb.x).length,
+      tracked: Object.keys(this.lb.p).length, cutoff: rows.length >= LB_TOP ? rows[LB_TOP - 1][1] : 0, rows: top, names, av,
+    });
     this.lbSavedAt = Date.now();
   }
   save(cfg, final) {
     this.saveHeroStats();
+    const now = Math.floor(Date.now() / 1000);
+    for (const m of this.matches) if (m.df >= 1 && !this.lb.dfm[m.id]) this.lb.dfm[m.id] = [m.df, m.t, now, ...m.p.map((p) => p.a).filter(Boolean)];
     if (final || Date.now() - this.lbSavedAt > 300_000) this.saveLeaderboard();
     this.matches = DC.prune(this.matches, cfg.top);
     this.ids = new Set(this.matches.map((m) => m.id));
@@ -379,7 +399,7 @@ async function scanRange(cfg, store, r, deadline, stats) {
       if (r.to != null && m.match_seq_num >= r.to) { r.cur = r.to; break; }
       store.state.checked++;
       if (store.consider(m, 'steam', cfg.modeStart)) stats.added++;
-      if (DC.isEventMatch(m, cfg.modeStart)) store.lbAdd(m, DC.isCompleted(m));   // MMR: каждый участок скана проходится ровно один раз
+      if (DC.isEventMatch(m, cfg.modeStart)) store.lbAdd(m, DC.isCompleted(m));   // примерный MMR — кого первым пересчитать
       if (m.game_mode === DC.EVENT_GAME_MODE) store.state.lastMatchTime = Math.max(store.state.lastMatchTime || 0, m.start_time);
       r.cur = m.match_seq_num + 1;
       last = m;
@@ -417,64 +437,59 @@ async function sequencePass(cfg, store, deadline) {
   return stats.added;
 }
 
-// ---------------- MMR: пересмотр истории, просканированной до появления MMR ----------------
-/** Запомнить, какие участки скан уже прошёл (их забеги в MMR ещё не попали). Вызывать до начала скана. */
-function mmrSnapshot(s) {
-  if (s.mmrRedo) return;
-  if (!s.ranges || !s.ranges.length) { s.mmrRedo = { chunks: [], total: 0 }; return; }
-  const open = s.ranges.filter((r) => r.to != null).map((r) => [r.cur, r.to]).sort((x, y) => x[0] - y[0]);
-  const live = s.ranges.find((r) => r.to == null);
-  s.mmrRedo = { snap: { open, live: live ? live.cur : 0 } };
-}
-/** Доля истории, которую ещё осталось пересмотреть для MMR (0 — готово). */
-function mmrRedoLeft(s) {
-  const R = s.mmrRedo;
-  if (!R || R.snap) return R ? 1 : 0;
-  if (!R.total) return 0;
-  const left = R.chunks.reduce((x, c) => x + Math.max(0, c.to - c.cur), 0);
-  return Math.round((left / R.total) * 1000) / 1000;
-}
-async function mmrRedoPass(cfg, store, deadline) {
-  const R = store.state.mmrRedo;
-  if (!R) return;
-  if (R.snap) {
-    let p = await findStartSeq(cfg);
-    const gaps = [];
-    for (const [cur, to] of R.snap.open) { if (p < cur) gaps.push([p, cur]); p = Math.max(p, to); }
-    if (p < R.snap.live) gaps.push([p, R.snap.live]);
-    const total = gaps.reduce((x, [a, b]) => x + b - a, 0), size = Math.max(1, Math.ceil(total / 6));
-    R.chunks = [];
-    for (const [a, b] of gaps) for (let x = a; x < b; x += size) R.chunks.push({ cur: x, to: Math.min(b, x + size) });
-    R.total = total;
-    delete R.snap;
-    log(`MMR: пересматриваю уже просканированную историю — ${R.chunks.length} участков`);
+// ---------------- MMR: точный пересчёт по всей истории игрока на OpenDota ----------------
+/** MMR игрока по списку его матчей с OpenDota; известная сложность берётся из dfm, остальные победы — как Шут. */
+function mmrExact(list, HS, dfm) {
+  let base = 0, n = 0, w = 0, bt = 0, last = 0, best = null;
+  for (const x of list) {
+    if ((x.start_time | 0) < DC.MODE_START) continue;
+    const r = DC.odRun(x);
+    if (dfm && dfm[r.id]) r.df = dfm[r.id][0];
+    last = Math.max(last, r.t);
+    const mm = DC.mmrRun(r, HS);
+    if (!mm) continue;
+    base += mm.v; n++;
+    if (r.completed) { w++; if (!bt || r.d < bt) bt = r.d; if (!best || mm.v > best[3]) best = [r.id, r.h, r.d, mm.v]; }
   }
-  const busy = new Set();
-  const worker = async () => {
-    while (Date.now() < deadline) {
-      const c = R.chunks.find((x) => x.cur < x.to && !busy.has(x));
-      if (!c) return;
-      busy.add(c);
-      try {
-        while (Date.now() < deadline && c.cur < c.to) {
-          const list = await steamSeq(cfg, c.cur, 100);
-          if (!list.length) { c.cur = c.to; break; }
-          for (const m of list) {
-            if (m.match_seq_num >= c.to) { c.cur = c.to; break; }
-            if (DC.isEventMatch(m, cfg.modeStart)) store.lbAdd(m, DC.isCompleted(m));
-            c.cur = m.match_seq_num + 1;
-          }
-        }
-      } catch (e) {
-        if (e.fatal) throw e;
-        log('MMR: пересмотр — ' + e.message + ' — жду и продолжаю');
-        await sleep(20_000);
-      } finally { busy.delete(c); }
+  return [base, n, w, bt, ...(best || [0, 0, 0, 0]), Math.floor(Date.now() / 1000), last];
+}
+/**
+ * Кого пересчитать в этот запуск: сначала игроки из топа, сыгравшие после проверки, потом новые кандидаты
+ * (игроки из рекордов и лучшие по примерному MMR скана), потом давно не проверенные из топа.
+ */
+function mmrQueue(store, budget) {
+  const lb = store.lb, X = lb.x, now = Math.floor(Date.now() / 1000);
+  const rows = store.mmrRows(), inTop = new Set(rows.slice(0, LB_TOP + 200).map((r) => r[0]));
+  const q = [], add = (a) => { if (q.length < budget && !q.includes(a)) q.push(a); };
+  Object.keys(lb.dirty).map(Number).filter((a) => inTop.has(a)).sort((a, b) => X[a][8] - X[b][8]).slice(0, Math.ceil(budget * 0.4)).forEach(add);
+  // новые кандидаты: самые быстрые игроки из рекордов вперемешку с лучшими по примерному MMR скана
+  const fast = new Map();
+  for (const m of store.matches) for (const p of m.p) if (p.a && !X[p.a] && !(fast.get(p.a) <= m.d)) fast.set(p.a, m.d);
+  const A = [...fast.entries()].sort((x, y) => x[1] - y[1]).map((x) => x[0]);
+  const B = Object.entries(lb.p).filter(([a]) => !X[a]).sort((x, y) => y[1][0] - x[1][0] || y[1][1] - x[1][1]).slice(0, budget).map(([a]) => Number(a));
+  for (let i = 0; i < Math.max(A.length, B.length) && q.length < budget; i++) { if (A[i]) add(A[i]); if (B[i]) add(B[i]); }
+  rows.slice(0, LB_TOP).map((r) => r[0]).filter((a) => now - X[a][8] > LB_REFRESH_S).sort((a, b) => X[a][8] - X[b][8]).forEach(add);
+  Object.keys(lb.dirty).map(Number).filter((a) => X[a]).sort((a, b) => X[a][8] - X[b][8]).forEach(add);
+  return q;
+}
+async function mmrExactPass(cfg, store, deadline) {
+  const q = mmrQueue(store, cfg.mmrPerRun || LB_OD_PER_RUN);
+  if (!q.length) return;
+  const proj = OD_PROJ.map((x) => 'project=' + x).join('&');
+  let done = 0, fails = 0;
+  for (const a of q) {
+    if (Date.now() > deadline - 60_000) break;
+    let list;
+    try { list = await getJSON(`${OPENDOTA}/players/${a}/matches?significant=0&game_mode=${DC.EVENT_GAME_MODE}&${proj}`, null, 2); } catch (e) {
+      if (++fails >= 3) { log('MMR: OpenDota не отвечает —', e.message, '— продолжу в следующий запуск'); break; }
+      continue;
     }
-  };
-  await Promise.all([worker(), worker(), worker()]);
-  R.chunks = R.chunks.filter((c) => c.cur < c.to);
-  if (!R.chunks.length && R.total) { log('MMR: история пересмотрена полностью'); R.total = 0; }
+    fails = 0;
+    store.lb.x[a] = mmrExact(Array.isArray(list) ? list : [], store.rankHS(), store.lb.dfm);
+    delete store.lb.dirty[a];
+    done++;
+  }
+  log(`MMR: пересчитано по полной истории ${done} игроков, всего проверено ${Object.keys(store.lb.x).length}`);
 }
 
 // ---------------- OpenDota: быстрый старт ----------------
@@ -762,9 +777,8 @@ async function runOnce(cfg, store, minutes) {
     }
   })();
   // скан всех матчей (рекорды, средние героев, таблица лидеров) и проверка кандидатов идут одновременно
-  mmrSnapshot(store.state);   // до первого запроса скана — чтобы не посчитать матч дважды
   const main = Promise.all([
-    mmrRedoPass(cfg, store, deadline).catch((e) => { log('MMR: ошибка пересмотра —', e.message); if (e.fatal) throw e; }),
+    mmrExactPass(cfg, store, deadline).catch((e) => { log('MMR: ошибка пересчёта —', e.message); }),
     candidatePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }),
     sequencePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }),
   ]);

@@ -295,10 +295,22 @@
     { r: 3800, n: 'Шпрехшталмейстер', c: '#c9a556' },
     { r: 4500, n: 'Хозяин балагана', c: '#f0dc9a' },
   ];
-  // MMR Балагана: все начинают с 2000, каждый забег даёт (оценка − 550) / 10 очков.
-  // «Овации» (850+) — около +30, средний забег — около 0, провал — от −15 до −50. Порядок забегов не важен.
-  const MMR_START = 2000, MMR_BASE = 550, MMR_CALIB = 5, MMR_MIN_DUR = 300;
-  const mmrDelta = (score) => Math.round((score - MMR_BASE) / 10);
+  // MMR Балагана: все начинают с 2000 и считают по всем играм события.
+  // Победа = сложность (Клоун 0, Остряк +10, Шут +20 … Безумие +50; неизвестная — как Шут)
+  //        + скорость (+5 за каждую минуту быстрее 28:00)
+  //        + лучший ОДИН показатель выше среднего на этом герое (+10 за каждые +50%, не больше +30; хил вдвое меньше).
+  // Поражение −40. Забеги короче 5 минут (вылеты, перезапуски) не считаются. Верхнего предела нет.
+  const MMR_START = 2000, MMR_CALIB = 5, MMR_MIN_DUR = 300, MMR_LOSS = -40;
+  const MMR_FAST = 28 * 60, MMR_FAST_PER_MIN = 5, MMR_DIFF_STEP = 10, MMR_DIFF_UNKNOWN = 3;
+  const MMR_STAT_PER_X = 20, MMR_STAT_MAX = 30;   // +10 за каждые +50% к среднему → +20 за каждое «ещё одно среднее»
+  const MMR_STATS = [
+    { k: 'lhm', i: 0, n: 'крипы', w: 1 },
+    { k: 'gpm', i: 1, n: 'золото', w: 1 },
+    { k: 'xpm', i: 2, n: 'опыт', w: 1 },
+    { k: 'hlm', i: 3, n: 'хил', w: 0.5 },
+  ];
+  /** Очки за сложность победы (неизвестная сложность считается как Шут). */
+  const mmrDiffPts = (df) => Math.min(5, Math.max(0, (df >= 1 ? df : MMR_DIFF_UNKNOWN) - 1)) * MMR_DIFF_STEP;
   const GRADES = [
     { s: 850, n: 'Овации', k: 's' },
     { s: 720, n: 'Браво', k: 'a' },
@@ -384,8 +396,48 @@
     }
     return { score, perf, speed, parts, grade: gradeOf(score) };
   }
-  /** Изменение MMR за забег (забеги короче 5 минут — вылеты и перезапуски — не считаются). */
-  function runMmr(r) { return r.sc && r.d >= MMR_MIN_DUR ? mmrDelta(r.sc.score) : null; }
+  /**
+   * Изменение MMR за забег. r = { h, d, won, completed, lh, gpm, xpm, hl, df }.
+   * null — забег не считается (короче 5 минут или «победа» без прохождения карнавала).
+   */
+  function mmrRun(r, HS) {
+    if (!r || !(r.d >= MMR_MIN_DUR)) return null;
+    if (!r.completed) return r.won ? null : { v: MMR_LOSS, loss: true };
+    const diff = mmrDiffPts(r.df);
+    const speed = r.d < MMR_FAST ? Math.round(((MMR_FAST - r.d) / 60) * MMR_FAST_PER_MIN) : 0;
+    let stat = 0, sk = null, sx = 0;
+    const b = heroBaseline(HS, r.h);
+    if (b) {
+      const m = runMetrics(r);
+      for (const S of MMR_STATS) {
+        const x = m[S.k], mu = b.mu[S.i];
+        if (x == null || !(mu > 1)) continue;
+        const v = Math.min(MMR_STAT_MAX, MMR_STAT_PER_X * (x / mu - 1)) * S.w;
+        if (v > stat) { stat = v; sk = S.k; sx = x / mu; }
+      }
+    }
+    stat = Math.round(stat);
+    return { v: diff + speed + stat, diff, dfKnown: r.df >= 1, speed, stat, sk, sx };
+  }
+  /** Подпись к изменению MMR: из чего оно сложилось. */
+  function mmrWhy(mm) {
+    if (!mm) return 'Забег не считается: короче 5 минут или без прохождения';
+    if (mm.loss) return `Поражение −${Math.abs(MMR_LOSS)}`;
+    const S = MMR_STATS.find((x) => x.k === mm.sk);
+    return [`Победа: ${mm.dfKnown ? '' : 'сложность неизвестна, как '}${DIFFS[Math.min(5, Math.max(0, mm.diff / MMR_DIFF_STEP))][1]} +${mm.diff}`,
+      mm.speed ? `скорость +${mm.speed}` : '',
+      mm.stat ? `${S.n} ×${mm.sx.toFixed(1).replace('.', ',')} от среднего +${mm.stat}` : ''].filter(Boolean).join(', ');
+  }
+  const runMmr = (r) => (r.mm ? r.mm.v : null);
+  /** Забег из списка матчей игрока на OpenDota (/players/{id}/matches). */
+  function odRun(x) {
+    const won = !!x.radiant_win === ((x.player_slot | 0) < 128);
+    return {
+      id: x.match_id, t: x.start_time | 0, h: x.hero_id, d: x.duration | 0, won,
+      completed: won && (x.duration | 0) >= MIN_DURATION && (x.level | 0) >= MIN_LEVEL,
+      lh: x.last_hits | 0, gpm: x.gold_per_min | 0, xpm: x.xp_per_min | 0, hl: x.hero_healing | 0, de: x.deaths | 0, lv: x.level | 0,
+    };
+  }
   /** MMR игрока по всем его забегам. До 5 учтённых забегов — калибровка. */
   function rating(runs) {
     let sum = 0, n = 0;
@@ -419,7 +471,7 @@
     return Math.round(v).toLocaleString('ru-RU');
   }
 
-  const api = { MMR_START, MMR_BASE, MMR_CALIB, MMR_MIN_DUR, mmrDelta, runMmr, RANK_METRICS, RANK_TIERS, GRADES, DUR_STEP, DUR_BINS, runMetrics, scoreRun, rating, tierOf, gradeOf, speedPct, DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
+  const api = { MMR_START, MMR_CALIB, MMR_MIN_DUR, MMR_LOSS, MMR_FAST, MMR_FAST_PER_MIN, MMR_DIFF_STEP, MMR_DIFF_UNKNOWN, MMR_STAT_MAX, MMR_STATS, mmrDiffPts, mmrRun, mmrWhy, runMmr, odRun, RANK_METRICS, RANK_TIERS, GRADES, DUR_STEP, DUR_BINS, runMetrics, scoreRun, rating, tierOf, gradeOf, speedPct, DIFFS, diffBucket, diffName, setReplay, TOP, EVENT_GAME_MODE, MODE_START, MIN_DURATION, MIN_LEVEL, MAX_DURATION, isRecordRun, isRecordRunCompact, JUNK_ITEMS, CATEGORIES, CAT_BY_ID,
     normalize, parsedStats, attachParsed, keyAbility, isEventMatch, isCompleted, isCompletedCompact, qualifies,
     entriesFor, top, rankOf, prune, fmtTime, fmtValue };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

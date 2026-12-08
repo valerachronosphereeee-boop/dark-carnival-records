@@ -409,3 +409,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 .offtop li { margin: 4px 0; }
 .offtop-box { margin: 16px 0 4px; padding: 12px 16px; border: 1px dashed var(--steel-600); border-radius: var(--r-sm); background: var(--steel-850); }
 .offtop-box > b { color: var(--brass-hi); font-weight: 600; }
+.affx { display: flex; flex-wrap: wrap; gap: 6px; }
+.afx { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 3px; border: 1px solid var(--steel-600); border-radius: var(--r-sm); background: var(--steel-850); font-size: 13px; line-height: 1.2; max-width: 100%; }
+.afx img { width: 24px; height: 24px; border-radius: 3px; object-fit: cover; flex: none; }
+.afx b { font: 600 12px/1 var(--ui, inherit); min-width: 18px; height: 18px; display: inline-grid; place-items: center; border-radius: 50%; color: #111; background: #9aa3ad; }
+.afx.lv2 b { background: #6fbf73; } .afx.lv3 b { background: #5b9be0; } .afx.lv4 b { background: #a979e0; } .afx.lv5 b { background: #e6b450; }
+.afx.relic { border-color: var(--brass); }

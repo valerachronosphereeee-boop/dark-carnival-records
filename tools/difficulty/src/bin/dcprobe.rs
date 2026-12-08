@@ -1,20 +1,18 @@
-// Разведка: что лежит в полной записи матча Балагана — сувениры, «примочки» на предметах, реликвии.
-// Читает .dem из stdin и в конце матча печатает классы сущностей и поля по ключевым словам.
+// Разведка: что лежит в полной записи матча Балагана — сувениры, «примочки» (affix) на предметах, реликвии.
+// Читает .dem (или архив Zstandard) из stdin и печатает инвентарь героев с примочками и сувенирами.
 use source2_demo::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 
-const KEYS: [&str; 18] = ["souvenir", "socket", "gem", "relic", "enhance", "upgrade", "rarity", "charm", "carnival",
-    "custom", "imbue", "empower", "attach", "tier", "bonus", "quality", "level", "charges"];
-
-fn hit(s: &str) -> bool { let l = s.to_lowercase(); KEYS.iter().any(|k| l.contains(k)) }
-
 #[derive(Default)]
-struct Probe { last_dump_tick: u32 }
+struct Probe { mid: bool }
 
-fn item_name(ctx: &Context, e: &Entity) -> String {
-    let idx = e.get_property_by_name("m_pEntity.m_nameStringableIndex").map(|v| format!("{:?}", v)).unwrap_or_default();
-    let n: i32 = idx.split(|c| c == '(' || c == ')').nth(1).unwrap_or("-1").parse().unwrap_or(-1);
+fn num(e: &Entity, f: &str) -> Option<i64> {
+    let s = format!("{:?}", e.get_property_by_name(f).ok()?);
+    s.split(|c| c == '(' || c == ')').nth(1)?.parse::<f64>().ok().map(|x| x as i64)
+}
+fn ename(ctx: &Context, e: &Entity) -> String {
+    let n = num(e, "m_pEntity.m_nameStringTableIndex").unwrap_or(-1);
     if n >= 0 {
         if let Ok(t) = ctx.string_tables().get_by_name("EntityNames") {
             if let Ok(r) = t.get_row_by_index(n as usize) { return r.key().to_string(); }
@@ -22,68 +20,76 @@ fn item_name(ctx: &Context, e: &Entity) -> String {
     }
     String::new()
 }
+fn item_line(ctx: &Context, it: &Entity) -> String {
+    let mut s = format!("{} [{}]", ename(ctx, it), it.class().name());
+    for f in ["m_iLevel", "m_nEldritchAffixID", "m_nImbuedAbility", "m_iCurrentCharges", "m_iPlayerOwnerID"] {
+        if let Some(v) = num(it, f) { s += &format!(" {}={}", f.trim_start_matches("m_"), v); }
+    }
+    s
+}
 
 fn dump(ctx: &Context, tag: &str) {
     println!("===== {} tick {} =====", tag, ctx.tick());
-    let mut classes: BTreeMap<String, usize> = BTreeMap::new();
-    for e in ctx.entities().iter() { *classes.entry(e.class().name().to_string()).or_default() += 1; }
-    println!("--- классы ({}):", classes.len());
-    for (c, n) in &classes { println!("  {} x{}", c, n); }
-    // поля по ключевым словам у героев, предметов, игроков и всех «карнавальных» классов
-    let mut item_fields: BTreeSet<String> = BTreeSet::new();
-    let mut hero_fields: BTreeSet<String> = BTreeSet::new();
-    let mut printed = 0usize;
+    // герои и их инвентарь
     for e in ctx.entities().iter() {
         let c = e.class().name();
-        let is_item = c.starts_with("CDOTA_Item");
-        let is_hero = c.starts_with("CDOTA_Unit_Hero_");
-        let special = hit(c) || c.contains("PlayerController") || c.contains("DataRadiant") || c.contains("PlayerPawn");
-        if !(is_item || is_hero || special) { continue; }
-        let mut lines = Vec::new();
+        if !c.starts_with("CDOTA_Unit_Hero_") { continue; }
+        println!("--- ГЕРОЙ {} игрок={:?}", c, num(e, "m_iPlayerID"));
         for f in e.fields() {
-            if is_item { item_fields.insert(f.name.clone()); }
-            if is_hero { hero_fields.insert(f.name.clone()); }
-            if let Some(v) = f.value {
-                if hit(&f.name) || (hit(c) && !c.starts_with("CDOTA_Unit_Hero_")) {
+            if f.name.starts_with("m_hItems") || f.name.contains("Souvenir") || f.name.contains("Affix") || f.name.contains("Eldritch") {
+                if let Some(v) = f.value {
                     let s = format!("{:?}", v);
-                    if s.contains("(0)") || s.contains("(false)") || s.contains("(0.0)") { continue; }
-                    lines.push(format!("    {} [{}] = {}", f.name, f.field_type, &s[..s.len().min(160)]));
+                    let h: u32 = s.split(|c| c == '(' || c == ')').nth(1).and_then(|x| x.parse().ok()).unwrap_or(16777215);
+                    if h == 16777215 { continue; }
+                    let it = ctx.entities().get_by_handle(h as usize).map(|it| item_line(ctx, it)).unwrap_or_else(|_| format!("?{}", h));
+                    println!("    {} -> {}", f.name, it);
                 }
             }
         }
-        let name = if is_item { item_name(ctx, e) } else { String::new() };
-        if !lines.is_empty() || (is_item && printed < 400) {
-            println!("--- #{} {} {}", e.index(), c, name);
-            for l in lines.iter().take(60) { println!("{}", l); }
-            printed += 1;
+    }
+    // все предметы с примочкой и все сущности примочек/сувениров
+    println!("--- предметы с m_nEldritchAffixID>1 и примочки/сувениры:");
+    for e in ctx.entities().iter() {
+        let c = e.class().name();
+        if !c.starts_with("CDOTA_Item") { continue; }
+        let aff = num(e, "m_nEldritchAffixID").unwrap_or(0);
+        if aff > 1 || c.contains("Affix") || c.contains("Souvenir") || c.contains("Relic") {
+            let owner = format!("{:?}", e.get_property_by_name("m_hOwnerEntity").ok());
+            println!("  #{} {} owner={}", e.index(), item_line(ctx, e), owner);
         }
     }
-    println!("--- все поля предметов ({}):", item_fields.len());
-    for f in &item_fields { println!("  {}", f); }
-    println!("--- поля героев по ключевым словам:");
-    for f in hero_fields.iter().filter(|f| hit(f)) { println!("  {}", f); }
-    println!("--- строки таблиц со словами souvenir/tonic/socket/gem/relic:");
+}
+
+fn tables(ctx: &Context) {
+    println!("--- таблицы строк:");
+    for t in ctx.string_tables().iter() { println!("  {} ({} строк)", t.name(), t.iter().count()); }
+    println!("--- EntityNames: affix / souvenir / socket:");
+    if let Ok(t) = ctx.string_tables().get_by_name("EntityNames") {
+        for r in t.iter() { let k = r.key().to_lowercase(); if k.contains("affix") || k.contains("souvenir") || k.contains("socket") || k.contains("eldritch") { println!("  {} {}", r.index(), r.key()); } }
+    }
+    println!("--- строки внутри значений таблиц (souvenir/affix/eldritch/tonic):");
+    let mut seen = BTreeSet::new();
     for t in ctx.string_tables().iter() {
-        let mut n = 0;
         for r in t.iter() {
-            let k = r.key().to_lowercase();
-            if ["souvenir", "tonic", "socket", "gem", "relic", "sappers", "scope"].iter().any(|w| k.contains(w)) {
-                if n < 80 { println!("  [{}] {}", t.name(), r.key()); }
-                n += 1;
+            let mut cands = vec![r.key().to_string()];
+            if let Some(v) = r.value() {
+                let mut cur = String::new();
+                for &b in v { if (0x20..0x7f).contains(&b) { cur.push(b as char); } else { if cur.len() >= 6 { cands.push(cur.clone()); } cur.clear(); } }
+                if cur.len() >= 6 { cands.push(cur); }
             }
+            for s in cands { let l = s.to_lowercase(); if ["souvenir", "affix", "eldritch", "tonic"].iter().any(|w| l.contains(w)) && seen.insert(format!("[{}] {}", t.name(), s)) {} }
         }
-        if n > 80 { println!("  [{}] … ещё {}", t.name(), n - 80); }
     }
+    for s in seen.iter().take(300) { println!("  {}", s); }
 }
 
 impl Observer for Probe {
     fn interests(&self) -> Interests { Interests::ENTITY_STATE | Interests::TICK_END | Interests::REPLAY_END }
     fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
-        // снимок в середине матча (часть предметов к концу может исчезнуть)
-        if self.last_dump_tick == 0 && ctx.tick() > 30 * 60 * 12 { self.last_dump_tick = ctx.tick(); dump(ctx, "середина матча"); }
+        if !self.mid && ctx.tick() > 30 * 60 * 20 { self.mid = true; dump(ctx, "20-я минута"); }
         Ok(())
     }
-    fn on_stop(&mut self, ctx: &Context) -> ObserverResult { dump(ctx, "конец матча"); Ok(()) }
+    fn on_stop(&mut self, ctx: &Context) -> ObserverResult { dump(ctx, "конец матча"); tables(ctx); Ok(()) }
 }
 
 fn main() {

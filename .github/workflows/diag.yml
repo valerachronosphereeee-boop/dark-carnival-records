@@ -14,12 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Собрать разведчик
-        run: cargo build --release --manifest-path tools/difficulty/Cargo.toml --bin dcprobe
+        run: cargo build --release --manifest-path tools/difficulty/Cargo.toml --bin dcitems
       - name: Скачать запись и разобрать
         run: |
           curl -s -o /tmp/r.dem.bz2 --max-time 300 "${{ inputs.url }}"
           ls -la /tmp/r.dem.bz2
-          tools/difficulty/target/release/dcprobe < /tmp/r.dem.bz2 > /tmp/probe.txt 2>&1 || true
+          tools/difficulty/target/release/dcitems < /tmp/r.dem.bz2 > /tmp/probe.txt 2>&1 || true
           wc -l /tmp/probe.txt
           head -n 6000 /tmp/probe.txt
       - uses: actions/upload-artifact@v4

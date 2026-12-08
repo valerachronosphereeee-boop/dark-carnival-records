@@ -1,11 +1,12 @@
 // Разведка: что лежит в полной записи матча Балагана — сувениры, «примочки» (affix) на предметах, реликвии.
 // Читает .dem (или архив Zstandard) из stdin и печатает инвентарь героев с примочками и сувенирами.
 use source2_demo::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use source2_demo::proto::CDotaModifierBuffTableEntry;
 use std::io::Read;
 
 #[derive(Default)]
-struct Probe { mid: bool }
+struct Probe { mid: bool, mods: BTreeMap<String, usize> }
 
 fn num(e: &Entity, f: &str) -> Option<i64> {
     let s = format!("{:?}", e.get_property_by_name(f).ok()?);
@@ -36,7 +37,7 @@ fn dump(ctx: &Context, tag: &str) {
         if !c.starts_with("CDOTA_Unit_Hero_") { continue; }
         println!("--- ГЕРОЙ {} игрок={:?}", c, num(e, "m_iPlayerID"));
         for f in e.fields() {
-            if f.name.starts_with("m_hItems") || f.name.contains("Souvenir") || f.name.contains("Affix") || f.name.contains("Eldritch") {
+            if f.name.contains("m_hItems") || f.name.contains("Souvenir") || f.name.contains("Affix") || f.name.contains("Eldritch") {
                 if let Some(v) = f.value {
                     let s = format!("{:?}", v);
                     let h: u32 = s.split(|c| c == '(' || c == ')').nth(1).and_then(|x| x.parse().ok()).unwrap_or(16777215);
@@ -83,13 +84,43 @@ fn tables(ctx: &Context) {
     for s in seen.iter().take(300) { println!("  {}", s); }
 }
 
+/** Кто носит модификатор: класс + игрок; имя способности/предмета, давшего модификатор. */
+fn who(ctx: &Context, h: u32) -> String {
+    if h == 16777215 { return "-".into(); }
+    match ctx.entities().get_by_handle(h as usize) {
+        Ok(e) => { let n = ename(ctx, e); let p = num(e, "m_iPlayerID").or_else(|| num(e, "m_iPlayerOwnerID")); format!("{}{}{}", e.class().name().trim_start_matches("CDOTA_"), if n.is_empty() { String::new() } else { format!(":{}", n) }, p.map(|x| format!("(игрок {})", x)).unwrap_or_default()) }
+        Err(_) => format!("?{}", h),
+    }
+}
+
 impl Observer for Probe {
-    fn interests(&self) -> Interests { Interests::ENTITY_STATE | Interests::TICK_END | Interests::REPLAY_END }
+    fn interests(&self) -> Interests { Interests::ENTITY_STATE | Interests::TICK_END | Interests::REPLAY_END | Interests::STRING_TABLE_STATE | Interests::STRING_TABLE_ENTRIES }
+    fn on_string_table(&mut self, ctx: &Context, st: &StringTable, modified: &[i32]) -> ObserverResult {
+        if st.name() != "ActiveModifiers" { return Ok(()); }
+        let names = match ctx.string_tables().get_by_name("ModifierNames") { Ok(t) => t, Err(_) => return Ok(()) };
+        for &i in modified {
+            let row = match st.get_row_by_index(i as usize) { Ok(r) => r, Err(_) => continue };
+            let v = match row.value() { Some(v) => v, None => continue };
+            let m = match CDotaModifierBuffTableEntry::decode(v) { Ok(m) => m, Err(_) => continue };
+            let cls = m.modifier_class.unwrap_or(-1);
+            let name = names.get_row_by_index(cls.max(0) as usize).map(|r| r.key().to_string()).unwrap_or_default();
+            let l = name.to_lowercase();
+            if !(l.contains("souvenir") || l.contains("affix") || l.contains("relic") || l.contains("eldritch")) { continue; }
+            let key = format!("{} | на {} | от {} | ур.{} стак {}", name, who(ctx, m.parent.unwrap_or(16777215)), who(ctx, m.ability.unwrap_or(16777215)), m.ability_level.unwrap_or(0), m.stack_count.unwrap_or(0));
+            *self.mods.entry(key).or_default() += 1;
+        }
+        Ok(())
+    }
     fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
         if !self.mid && ctx.tick() > 30 * 60 * 20 { self.mid = true; dump(ctx, "20-я минута"); }
         Ok(())
     }
-    fn on_stop(&mut self, ctx: &Context) -> ObserverResult { dump(ctx, "конец матча"); tables(ctx); Ok(()) }
+    fn on_stop(&mut self, ctx: &Context) -> ObserverResult {
+        dump(ctx, "конец матча");
+        println!("--- модификаторы сувениров/примочек/реликвий за матч ({}):", self.mods.len());
+        for (k, n) in self.mods.iter().take(400) { println!("  {} x{}", k, n); }
+        tables(ctx); Ok(())
+    }
 }
 
 fn main() {

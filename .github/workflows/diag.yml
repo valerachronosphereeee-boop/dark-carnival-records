@@ -20,6 +20,8 @@ jobs:
           curl -s -o /tmp/r.dem.bz2 --max-time 300 "${{ inputs.url }}"
           ls -la /tmp/r.dem.bz2
           tools/difficulty/target/release/dcitems < /tmp/r.dem.bz2 > /tmp/probe.txt 2>&1 || true
+          # номера аккаунтов игроков в журнал и файлы не попадают
+          sed -i -E 's/"steam":"[0-9]+"/"steam":"скрыт"/g' /tmp/probe.txt
           wc -l /tmp/probe.txt
           head -n 6000 /tmp/probe.txt
       - uses: actions/upload-artifact@v4

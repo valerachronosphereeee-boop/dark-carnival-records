@@ -405,3 +405,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 .lb-pages a { padding: 5px 10px; border: 1px solid var(--steel-600); border-radius: var(--r-sm); text-decoration: none; color: var(--text); font-size: 14px; }
 .lb-pages a.on { border-color: var(--brass); color: var(--brass-hi); }
 .mmr-spark { display: block; width: 100%; max-width: 460px; height: 54px; margin: 10px 0 2px; opacity: .9; }
+.offtop { margin: 8px 0 6px; padding-left: 20px; color: var(--text-dim, #b7bcc4); line-height: 1.55; }
+.offtop li { margin: 4px 0; }
+.offtop-box { margin: 16px 0 4px; padding: 12px 16px; border: 1px dashed var(--steel-600); border-radius: var(--r-sm); background: var(--steel-850); }
+.offtop-box > b { color: var(--brass-hi); font-weight: 600; }

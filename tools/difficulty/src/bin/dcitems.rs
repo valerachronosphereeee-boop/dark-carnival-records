@@ -10,7 +10,7 @@ use std::io::Read;
 struct P { hero: String, steam: u64, af: BTreeMap<String, i64>, rl: BTreeSet<String> }
 
 #[derive(Default)]
-struct Reader { players: BTreeMap<i64, P> }
+struct Reader { players: BTreeMap<i64, P>, res_steam: BTreeMap<i64, u64> }
 
 fn num(e: &Entity, f: &str) -> Option<i64> {
     let s = format!("{:?}", e.get_property_by_name(f).ok()?);
@@ -61,11 +61,31 @@ impl Observer for Reader {
             let c = e.class().name();
             if c.starts_with("CDOTA_Unit_Hero_") {
                 if let Some(pid) = num(e, "m_iPlayerID") { let p = self.players.entry(pid).or_default(); if p.hero.is_empty() { p.hero = ename(ctx, e); } }
-            } else if c == "CDOTAPlayerController" {
-                let pid = num(e, "m_nPlayerID").or_else(|| num(e, "m_iPlayerID"));
-                let st = unum(e, "m_steamID").unwrap_or(0);
+            } else if c == "CDOTAPlayerController" || c == "CDOTA_PlayerResource" {
+                // SteamID: у контроллера игрока — поле …steamID, у PlayerResource — m_vecPlayerData.NNNN.m_iPlayerSteamID
+                let (mut pid, mut st) = (None::<i64>, 0u64);
+                for f in e.fields() {
+                    let l = f.name.to_lowercase();
+                    let Some(v) = f.value else { continue };
+                    let s = format!("{:?}", v);
+                    let x = s.split(|c| c == '(' || c == ')').nth(1).unwrap_or("");
+                    if c == "CDOTAPlayerController" {
+                        if l.ends_with("playerid") && pid.is_none() { pid = x.parse::<f64>().ok().map(|y| y as i64); }
+                        if l.ends_with("steamid") { st = x.parse().unwrap_or(0); }
+                    } else if l.ends_with("m_iplayersteamid") {
+                        let idx: i64 = f.name.split('.').find(|p| p.len() == 4 && p.chars().all(|ch| ch.is_ascii_digit())).and_then(|p| p.parse().ok()).unwrap_or(-1);
+                        let sid: u64 = x.parse().unwrap_or(0);
+                        if idx >= 0 && sid > 0 { self.res_steam.insert(idx, sid); }
+                    }
+                }
                 if let Some(pid) = pid { if st > 0 { self.players.entry(pid).or_default().steam = st; } }
             }
+        }
+        // запасной путь: PlayerResource хранит игроков по порядку (0,1,2,3), а у героев номера 0,2,4,6
+        let pids: Vec<i64> = self.players.keys().cloned().collect();
+        for (i, pid) in pids.iter().enumerate() {
+            let p = self.players.get_mut(pid).unwrap();
+            if p.steam == 0 { if let Some(s) = self.res_steam.get(&(i as i64)).or_else(|| self.res_steam.get(pid)) { p.steam = *s; } }
         }
         Ok(())
     }

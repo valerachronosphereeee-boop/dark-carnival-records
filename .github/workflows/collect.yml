@@ -14,9 +14,10 @@ permissions:
   id-token: write
   actions: write
 
+# публикация после правки сайта (push) не ждёт 22-минутный сбор: у неё своя очередь, и новая публикация отменяет старую
 concurrency:
-  group: collect
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'push' && 'publish' || 'collect' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   collect:

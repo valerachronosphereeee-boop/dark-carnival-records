@@ -1,17 +1,28 @@
-name: Проверка загрузки записей
+name: Разведка записи матча
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Ссылка на запись матча (replayNNN.valve.net/570/ID_SALT.dem.bz2)
+        default: http://replay182.valve.net/570/9123563172_357909445.dem.bz2
 
 jobs:
-  diag:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
-      - name: Запрос к серверу записей Valve
+      - uses: actions/checkout@v4
+      - name: Собрать разведчик
+        run: cargo build --release --manifest-path tools/difficulty/Cargo.toml --bin dcprobe
+      - name: Скачать запись и разобрать
         run: |
-          U=http://replay443.valve.net/570/9120044737_494487765.dem.bz2
-          curl -s -o /tmp/r.bz2 -r 0-1500000 --max-time 40 "$U"
-          head -c 64 /tmp/r.bz2 | xxd
-          file /tmp/r.bz2
-          curl -sI --max-time 30 "$U" | head -20
+          curl -s -o /tmp/r.dem.bz2 --max-time 300 "${{ inputs.url }}"
+          ls -la /tmp/r.dem.bz2
+          tools/difficulty/target/release/dcprobe < /tmp/r.dem.bz2 > /tmp/probe.txt 2>&1 || true
+          wc -l /tmp/probe.txt
+          head -n 6000 /tmp/probe.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe
+          path: /tmp/probe.txt

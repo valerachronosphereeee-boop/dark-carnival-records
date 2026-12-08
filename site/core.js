@@ -208,7 +208,26 @@
     return out;
   }
 
-  /** Топ категории с фильтрами f = { party, hero, player }. */
+  /**
+   * Одно место на игрока: в каждой таблице игрок с открытым профилем стоит только один раз — с лучшим забегом.
+   * Забег, где хоть один такой игрок уже стоит выше, в таблицу не попадает (виден в профиле с пояснением).
+   * Скрытые профили сравнить нельзя — их забеги остаются в таблице как есть.
+   */
+  const knownAcc = (p) => p && p.a && p.a !== ANON;
+  function onePlace(cat, sorted) {
+    const at = new Map(), shown = [];
+    for (const e of sorted) {
+      const accs = (cat.group === 'team' ? e.m.p : [e.p]).filter(knownAcc).map((p) => p.a);
+      const clash = accs.filter((a) => at.has(a));
+      if (clash.length) { e.hidden = { place: shown.length + 1, by: clash.map((a) => ({ a, place: at.get(a) })) }; continue; }
+      e.hidden = null;
+      shown.push(e);
+      for (const a of accs) at.set(a, shown.length);
+    }
+    return shown;
+  }
+
+  /** Топ категории с фильтрами f = { party, hero, player }. При поиске игрока показываются все его забеги. */
   function top(cat, matches, f, names, n) {
     f = f || {};
     const q = (f.player || '').trim().toLowerCase();
@@ -227,18 +246,25 @@
       return true;
     });
     list.sort(cmp(cat));
-    return n === Infinity ? list : list.slice(0, n || TOP);
+    const shown = q ? list : onePlace(cat, list);
+    return n === Infinity ? shown : shown.slice(0, n || TOP);
   }
 
-  /** Место, которое занял бы матч в категории. */
-  function rankOf(cat, matches, m) {
-    const mine = entriesFor(cat, [m]);
+  /**
+   * Место матча в категории (общий топ). Если матч не попал в таблицу из-за правила «одно место на игрока»,
+   * rank = null, а hidden = { place — какое место он бы занял, by — [{ a, place }] игроки, которые уже стоят выше }.
+   * acc — смотреть забег глазами этого игрока (для личных категорий).
+   */
+  function rankOf(cat, matches, m, acc) {
+    const all = entriesFor(cat, matches.filter((x) => x.id !== m.id).concat([m])).sort(cmp(cat));
+    onePlace(cat, all);
+    const mine = all.filter((e) => e.m === m && (!acc || cat.group === 'team' || (e.p && e.p.a === acc)));
     if (!mine.length) return null;
-    mine.sort(cmp(cat));
-    const best = mine[0];
-    let rank = 1;
-    for (const e of entriesFor(cat, matches.filter((x) => x.id !== m.id))) if (better(cat, e, best)) rank++;
-    return { rank, v: best.v, p: best.p };
+    const shownBefore = (e) => all.slice(0, all.indexOf(e)).filter((x) => !x.hidden).length;
+    const vis = mine.find((e) => !e.hidden);
+    if (vis) return { rank: shownBefore(vis) + 1, v: vis.v, p: vis.p };
+    const e = mine[0];
+    return { rank: null, v: e.v, p: e.p, hidden: e.hidden };
   }
 
   /**
@@ -265,7 +291,10 @@
       const c = cmp(cat);
       for (const g of groups.values()) {
         g.sort(c);
+        // держим и топ-N без правила «одно место» (их покажем в профилях), и топ-N после него — он уходит глубже
         for (let i = 0; i < Math.min(n, g.length); i++) keep.add(g[i].m.id);
+        const shown = onePlace(cat, g);
+        for (let i = 0; i < Math.min(n, shown.length); i++) keep.add(shown[i].m.id);
       }
     }
     return matches.filter((m) => keep.has(m.id));

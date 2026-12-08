@@ -74,17 +74,22 @@
   }
 
   // ---------- загрузка ----------
-  async function getJSON(u) { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error(r.status); return r.json(); }
+  // no-cache: браузер переспрашивает сервер, но неизменённый файл заново не качает (ответ 304)
+  async function getJSON(u) { const r = await fetch(u, { cache: 'no-cache' }); if (!r.ok) throw new Error(r.status); return r.json(); }
   async function load() {
-    [H, ITEMS, ABILS] = await Promise.all(['data/heroes.json', 'data/items.json', 'data/abilities.json'].map((u) => getJSON(u).catch(() => ({}))));
+    const [lists] = await Promise.all([
+      Promise.all(['data/heroes.json', 'data/items.json', 'data/abilities.json'].map((u) => getJSON(u).catch(() => ({})))),
+      refreshData(),
+    ]);
+    [H, ITEMS, ABILS] = lists;
     for (const [id, it] of Object.entries(ITEMS)) if (it.k) KEYIDX[it.k.replace(/^item_/, '')] = Number(id);
-    await refreshData();
-    try { SERVER = !!(await getJSON('api/status')).server; } catch { SERVER = false; }
+    if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') { try { SERVER = !!(await getJSON('api/status')).server; } catch { SERVER = false; } }
   }
   async function refreshData() {
-    try { DATA = await getJSON('data/records.json'); } catch { DATA = { meta: {}, names: {}, matches: [] }; }
+    const [d, hs] = await Promise.all([getJSON('data/records.json').catch(() => null), getJSON('data/hero_stats.json').catch(() => null)]);
+    DATA = d || (DATA.matches.length ? DATA : { meta: {}, names: {}, matches: [], failed: true });
     DATA.names = DATA.names || {};
-    try { HS = await getJSON('data/hero_stats.json'); } catch { HS = { heroes: {} }; }
+    HS = hs || (HS.heroes && Object.keys(HS.heroes).length ? HS : { heroes: {} });
     HS.heroes = HS.heroes || {};
   }
 
@@ -852,7 +857,10 @@
     document.addEventListener('click', (e) => { const p = $('#hselpop'); if (p && !e.target.closest('#hsel')) p.hidden = true; });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { const p = $('#hselpop'); if (p) p.hidden = true; } });
     bindTips();
+    const mainEl = $('#main');
+    if (mainEl && !mainEl.innerHTML.trim()) mainEl.innerHTML = '<div class="wrap page"><div class="empty"><b>Загружаю рекорды…</b>База забегов большая, на медленном интернете первая загрузка может занять до минуты.</div></div>';
     await load();
+    if (DATA.failed && mainEl) { mainEl.innerHTML = '<div class="wrap page"><div class="empty"><b>Не удалось загрузить данные</b>Проверьте интернет и обновите страницу. Если не помогает — сайт как раз обновляется, загляните через пару минут.</div></div>'; return; }
     window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
     await render();
     // фоновое обновление данных: локально — каждые 20 секунд, на хостинге — раз в 5 минут

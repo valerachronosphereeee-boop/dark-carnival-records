@@ -211,13 +211,13 @@
   /**
    * Одно место на игрока: в каждой таблице игрок с открытым профилем стоит только один раз — с лучшим забегом.
    * Забег, где хоть один такой игрок уже стоит выше, в таблицу не попадает (виден в профиле с пояснением).
-   * Скрытые профили сравнить нельзя — их забеги остаются в таблице как есть.
+   * Скрытый профиль узнаём по метке hx из записи матча (если сборщик её прочитал) — сама личность не раскрывается.
    */
-  const knownAcc = (p) => p && p.a && p.a !== ANON;
+  const playerKey = (p) => (p && p.a && p.a !== ANON ? p.a : p && p.hx ? 'h' + p.hx : null);
   function onePlace(cat, sorted) {
     const at = new Map(), shown = [];
     for (const e of sorted) {
-      const accs = (cat.group === 'team' ? e.m.p : [e.p]).filter(knownAcc).map((p) => p.a);
+      const accs = (cat.group === 'team' ? e.m.p : [e.p]).map(playerKey).filter(Boolean);
       const clash = accs.filter((a) => at.has(a));
       if (clash.length) { e.hidden = { place: shown.length + 1, by: clash.map((a) => ({ a, place: at.get(a) })) }; continue; }
       e.hidden = null;

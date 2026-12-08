@@ -46,6 +46,12 @@
   const heroName = (h) => (H[h] ? H[h].n : 'Герой ' + h);
   const heroImg = (h) => (H[h] ? `<img loading="lazy" src="${CDN}${H[h].img}" alt="${esc(heroName(h))}" onerror="__noimg(this)">` : `<div class="noimg">?</div>`);
   const pname = (p) => p.nm || (p.a && DATA.names[p.a]) || (p.a ? 'Игрок ' + p.a : 'Скрытый профиль');
+  /** Пояснение к забегу, который не попал в таблицу по правилу «одно место на игрока». */
+  const hiddenWhy = (c, rk) => {
+    const by = rk.hidden.by.map((x) => `<a href="#/p/${x.a}">${esc(pname({ a: x.a }))}</a> (${x.place}-е место)`).join(', ');
+    return `«${esc(c.title)}» — по результату ${DC.fmtValue(c, rk.v)} это было бы ${rk.hidden.place}-е место, но выше в этой таблице уже ${rk.hidden.by.length > 1 ? 'стоят' : 'стоит'} ${by}.`;
+  };
+  const ONE_PLACE_NOTE = 'В каждой таблице рекордов игрок стоит только один раз — со своим лучшим забегом, чтобы один и тот же стак не занимал весь топ. Забег, где кто-то из игроков уже есть в таблице выше, в неё не попадает, но остаётся в профилях игроков и на странице матча. Скрытые профили сравнить нельзя, поэтому на них правило не действует.';
   const dateOf = (t) => new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
   const PARTY = ['', 'соло', 'дуо', 'трио', 'вчетвером'];
   const partyLbl = (n) => PARTY[n] || n + ' игрока';
@@ -245,6 +251,7 @@
         return `<a class="row r${r}" href="#/match/${e.m.id}" style="text-decoration:none;color:inherit"><div class="rk">${r}</div><div class="v">${DC.fmtValue(cat, e.v)}</div>${team ? party(e.m) : solo(e)}<div class="when">${when}</div><div class="chev">›</div></a>`;
       }).join('')}</div>`;
     }
+    if (!recState.player) note += `<p class="note">Каждый игрок с открытым профилем занимает в таблице одно место — с лучшим забегом. Остальные его рекорды видны в профиле и на странице матча.</p>`;
     body.innerHTML = html + note;
   }
 
@@ -296,10 +303,11 @@
 
     // места в рекордах
     const pool = inBase ? DATA.matches : DATA.matches.concat([m]);
-    const badges = [];
+    const badges = [], hiddenNotes = [];
     if (won && m.d <= DC.MAX_DURATION) for (const c of DC.CATEGORIES) {
       const r = DC.rankOf(c, pool, m);
-      if (r && r.rank <= DC.TOP) badges.push(`<a class="badge ${r.rank <= 3 ? 'gold' : ''}" href="#/r/${c.id}"><b>${r.rank}</b>${esc(c.title)}${r.p ? ', ' + esc(pname(r.p)) : ''}</a>`);
+      if (r && r.rank && r.rank <= DC.TOP) badges.push(`<a class="badge ${r.rank <= 3 ? 'gold' : ''}" href="#/r/${c.id}"><b>${r.rank}</b>${esc(c.title)}${r.p ? ', ' + esc(pname(r.p)) : ''}</a>`);
+      else if (r && r.hidden && r.hidden.place <= DC.TOP) hiddenNotes.push(`<li>${hiddenWhy(c, r)}</li>`);
     }
     const resTxt = won ? (m.d > DC.MAX_DURATION ? 'Пройден, но дольше 40 минут' : 'Пройден') : m.win ? 'Закончился досрочно' : 'Не пройден';
 
@@ -314,6 +322,7 @@
         <span class="fact">${dateOf(m.t)}</span></div>
       <div class="ext"><a href="https://www.opendota.com/matches/${m.id}" target="_blank" rel="noopener">OpenDota</a><a href="https://stratz.com/matches/${m.id}" target="_blank" rel="noopener">STRATZ</a><a href="https://www.dotabuff.com/matches/${m.id}" target="_blank" rel="noopener">Dotabuff</a></div>
       ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
+      ${hiddenNotes.length ? `<div class="offtop-box"><b>Рекорд вне таблиц</b><ul class="offtop">${hiddenNotes.join('')}</ul><p class="mini-note">${ONE_PLACE_NOTE}</p></div>` : ''}
       ${!inBase && won && SERVER ? `<p><button class="find-add" id="addbtn">Добавить забег в базу рекордов</button> <span id="addres" class="muted"></span></p>` : ''}
       <h2 class="sec-title">Итоги забега</h2>
       <div class="scroll"><table class="tbl"><thead><tr><th>Игрок</th><th>Оценка</th><th>Уровень</th><th>Смерти</th><th>Крипы</th><th>GPM</th><th>Ценность</th><th>Урон</th><th>По боссам</th><th>Затанчено</th><th>Хил</th></tr></thead><tbody>
@@ -590,12 +599,15 @@
     const inRec = DATA.matches.filter((m) => m.p.some((p) => p.a === id));
     let recHtml = '';
     if (inRec.length) {
-      const badges = [];
+      const badges = [], offTop = [];
       for (const c of DC.CATEGORIES) for (const m of inRec) {
-        const rk = DC.rankOf(c, DATA.matches, m);
-        if (rk && rk.rank <= DC.TOP && (c.group === 'team' || (rk.p && rk.p.a === id))) badges.push(`<a class="badge ${rk.rank <= 3 ? 'gold' : ''}" href="#/match/${m.id}"><b>${rk.rank}</b>${esc(c.title)}</a>`);
+        const rk = DC.rankOf(c, DATA.matches, m, id);
+        if (!rk) continue;
+        if (rk.rank && rk.rank <= DC.TOP) badges.push(`<a class="badge ${rk.rank <= 3 ? 'gold' : ''}" href="#/match/${m.id}"><b>${rk.rank}</b>${esc(c.title)}</a>`);
+        else if (rk.hidden && rk.hidden.place <= DC.TOP) offTop.push(`<li><a href="#/match/${m.id}">Забег ${dateOf(m.t)}</a>: ${hiddenWhy(c, rk)}</li>`);
       }
       if (badges.length) recHtml = `<h2 class="sec-title">Места в рекордах</h2><div class="badges">${badges.slice(0, 30).join('')}</div>`;
+      if (offTop.length) recHtml += `<h2 class="sec-title">Рекорды вне таблиц</h2><p class="mini-note">${ONE_PLACE_NOTE}</p><ul class="offtop">${offTop.slice(0, 20).join('')}</ul>`;
     }
 
     // все забеги

@@ -653,6 +653,7 @@ async function parsePass(cfg, store) {
 // качаем первые ~1,5 МБ архива с серверов Valve, распаковываем и читаем поле m_nCustomGameDifficulty
 // маленькой программой tools/difficulty (Rust). Адрес записи (кластер и соль) даёт OpenDota у разобранных матчей.
 const { execFile } = require('child_process');
+const crypto = require('crypto');
 const DIFF_TOOL = path.join(ROOT, 'tools', 'difficulty', 'target', 'release', 'dcdiff');
 const BZ_PREFIX = 'import bz2,sys\nd=bz2.BZ2Decompressor()\ntry:\n  sys.stdout.buffer.write(d.decompress(sys.stdin.buffer.read()))\nexcept Exception:\n  pass\n';
 
@@ -670,6 +671,51 @@ function readDifficulty(m) {
       resolve(Number.isInteger(v) && v >= 1 ? { v } : { fail: err ? err.message : t || 'нет ответа' });
     });
   });
+}
+
+// ---------------- примочки и реликвии: полная запись матча ----------------
+const ITEMS_TOOL = path.join(ROOT, 'tools', 'difficulty', 'target', 'release', 'dcitems');
+const ITEMS_PER_RUN = 6;
+/** Скачать полную запись (~20 МБ) и прочитать примочки, реликвии и SteamID игроков. */
+function readItems(m) {
+  const url = `http://replay${m.rs[0]}.valve.net/570/${m.id}_${m.rs[1]}.dem.bz2`;
+  const sh = 'set -o pipefail; f=/tmp/dcf_$3; code=$(curl -s -o $f -w "%{http_code}" --max-time 240 "$1"); ' +
+    'if [ "$code" = 404 ]; then echo gone; rm -f $f; exit 0; fi; ' +
+    'if [ "$code" != 200 ]; then echo "http$code"; rm -f $f; exit 0; fi; ' +
+    'if [ "$(head -c 3 $f)" = BZh ]; then python3 -c "$2" < $f | "$4"; else "$4" < $f; fi; rm -f $f';
+  return new Promise((resolve) => {
+    execFile('bash', ['-c', sh, '_', url, BZ_PREFIX, String(m.id), ITEMS_TOOL], { timeout: 330_000, maxBuffer: 8 << 20 }, (err, out) => {
+      const t = String(out || '').trim().split('\n').pop();
+      if (t === 'gone') return resolve({ gone: true });
+      try { const j = JSON.parse(t); if (j.players && j.players.length) return resolve({ j }); resolve({ fail: j.error || 'пустой ответ' }); } catch { resolve({ fail: err ? err.message : t.slice(0, 80) || 'нет ответа' }); }
+    });
+  });
+}
+/** Скрытый профиль: вместо аккаунта — необратимая метка, только чтобы узнавать тот же стак (на сайте не показывается). */
+const hiddenTag = (acc, cfg) => crypto.createHmac('sha256', String(cfg.steamApiKey || 'dc')).update(String(acc)).digest('hex').slice(0, 12);
+async function itemsPass(cfg, store, deadline) {
+  if (!fs.existsSync(ITEMS_TOOL)) return 0;
+  const D = (store.state.items = store.state.items || { fails: {} });
+  const todo = store.matches.filter((m) => m.ax === undefined && m.rs).sort((a, b) => a.d - b.d).slice(0, ITEMS_PER_RUN);
+  let got = 0;
+  for (const m of todo) {
+    if (Date.now() > deadline - 330_000) break;
+    const r = await readItems(m);
+    if (r.gone) { m.ax = -2; continue; }
+    if (!r.j) { if ((D.fails[m.id] = (D.fails[m.id] || 0) + 1) >= 2) { m.ax = -1; log(`примочки ${m.id}: не читаются (${r.fail})`); } continue; }
+    const byHero = new Map(r.j.players.map((x) => [x.hero.replace('npc_dota_hero_', ''), x]));
+    for (const p of m.p) {
+      const x = byHero.get(heroShort(p.h));
+      if (!x) continue;
+      if (x.af.length) p.af = x.af.sort((a, b) => b[1] - a[1]);
+      if (x.rl.length) p.rl = x.rl.map((k) => k.replace('dark_carnival_relic_', ''));
+      const acc = x.steam && x.steam !== '0' ? Number(BigInt(x.steam) - 76561197960265728n) : 0;
+      if (!p.a && acc > 0) p.hx = hiddenTag(acc, cfg);
+    }
+    m.ax = 1; got++;
+  }
+  if (got) log(`примочки и реликвии: прочитано ${got} записей, всего ${store.matches.filter((m) => m.ax === 1).length} из ${store.matches.length}`);
+  return got;
 }
 
 async function difficultyPass(cfg, store, deadline) {
@@ -773,6 +819,7 @@ async function runOnce(cfg, store, minutes) {
     while (Date.now() < deadline - 90_000) {
       try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
       try { await difficultyPass(cfg, store, deadline); } catch (e) { log('сложность: ошибка —', e.message); }
+      try { await itemsPass(cfg, store, deadline); } catch (e) { log('примочки: ошибка —', e.message); }
       await sleep(Math.max(0, Math.min(240_000, deadline - 90_000 - Date.now())));
     }
   })();

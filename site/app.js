@@ -48,10 +48,10 @@
   const pname = (p) => p.nm || (p.a && DATA.names[p.a]) || (p.a ? 'Игрок ' + p.a : 'Скрытый профиль');
   /** Пояснение к забегу, который не попал в таблицу по правилу «одно место на игрока». */
   const hiddenWhy = (c, rk) => {
-    const by = rk.hidden.by.map((x) => `<a href="#/p/${x.a}">${esc(pname({ a: x.a }))}</a> (${x.place}-е место)`).join(', ');
+    const by = rk.hidden.by.map((x) => (typeof x.a === 'string' ? 'скрытый профиль' : `<a href="#/p/${x.a}">${esc(pname({ a: x.a }))}</a>`) + ` (${x.place}-е место)`).join(', ');
     return `«${esc(c.title)}» — по результату ${DC.fmtValue(c, rk.v)} это было бы ${rk.hidden.place}-е место, но выше в этой таблице уже ${rk.hidden.by.length > 1 ? 'стоят' : 'стоит'} ${by}.`;
   };
-  const ONE_PLACE_NOTE = 'В каждой таблице рекордов игрок стоит только один раз — со своим лучшим забегом, чтобы один и тот же стак не занимал весь топ. Забег, где кто-то из игроков уже есть в таблице выше, в неё не попадает, но остаётся в профилях игроков и на странице матча. Скрытые профили сравнить нельзя, поэтому на них правило не действует.';
+  const ONE_PLACE_NOTE = 'В каждой таблице рекордов игрок стоит только один раз — со своим лучшим забегом, чтобы один и тот же стак не занимал весь топ. Забег, где кто-то из игроков уже есть в таблице выше, в неё не попадает, но остаётся в профилях игроков и на странице матча. Скрытые профили сайт узнаёт по записи матча, не раскрывая, кто это, — пока запись не прочитана, на них правило не действует.';
   const dateOf = (t) => new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
   const PARTY = ['', 'соло', 'дуо', 'трио', 'вчетвером'];
   const partyLbl = (n) => PARTY[n] || n + ' игрока';
@@ -345,6 +345,7 @@
             ${p.nt && p.nt !== 12422 ? `<div>${itemSlot(p.nt, 'neutral')}<div class="cap">нейтральный</div></div>` : ''}
           </div></section>
           <section><h3>Прокачка способностей</h3>${ab.length ? `<div class="skills">${ab.map((a, i) => abilityIcon(a, i + 1)).join('')}</div>` : '<p class="mini-note">Нет данных о прокачке.</p>'}</section>
+          ${affixHtml(p, m)}
           ${p.pl && p.pl.length ? `<section><h3>Порядок покупок</h3><div class="buys">${p.pl.map(([tm, key]) => `<div class="buy">${itemSlot(KEYIDX[key] || 0)}${fmtClock(tm)}</div>`).join('')}</div></section>` : ''}
         </div></article>`;
     }
@@ -357,6 +358,43 @@
       $('#addres').textContent = r.reason; ab.remove();
       if (r.ok) await refreshData();
     };
+  }
+
+  // ================= ПРИМОЧКИ И РЕЛИКВИИ =================
+  const AFX_WORDS = { AbilityCooldown: 'перезарядка', AbilityManaCost: 'расход маны', AbilityCastRange: 'дальность', AbilityChargeRestoreTime: 'восстановление зарядов',
+    AbilityDuration: 'длительность', AbilityDamage: 'урон', damage: 'урон', radius: 'радиус', duration: 'длительность', speed: 'скорость', bonus: 'бонус', movement: 'передвижения',
+    slow: 'замедление', slows: 'замедление', chance: 'шанс', additional: 'доп.', targets: 'цели', total: 'всего', strikes: 'ударов', num: 'число', mana: 'мана', regen: 'реген',
+    restore: 'восстановление', stack: 'стаков', limit: 'лимит', per: 'за', second: 'сек', round: 'раунд', spell: 'заклинаний', amp: 'усиление', distance: 'дистанция',
+    multiplier: 'множитель', barrier: 'барьер', launch: 'запуск', defense: 'защита', tree: 'деревья', scale: 'масштаб', heal: 'лечение', healing: 'лечение', armor: 'броня',
+    attack: 'атака', range: 'дальность', cooldown: 'перезарядка', count: 'количество', charges: 'заряды', max: 'макс.', min: 'мин.', interval: 'интервал', width: 'ширина',
+    stun: 'оглушение', health: 'здоровье', hp: 'здоровье', crit: 'крит', critical: 'крит', agility: 'ловкость', strength: 'сила', intellect: 'интеллект', all: 'все', stats: 'атрибуты',
+    gold: 'золото', xp: 'опыт', revenants: 'призраков', souls: 'душ', units: 'существ', bounces: 'отскоков', jumps: 'прыжков', waves: 'волн', projectiles: 'снарядов', summons: 'призывов', wards: 'вардов', lifesteal: 'вампиризм', evasion: 'уклонение', magic: 'маг.', resistance: 'сопротивление', projectile: 'снаряда', count_: '', and: 'и', of: '', the: '' };
+  const AFX_SPECIAL = { item_stat_bonus: 'Бонус к параметрам предмета', item_active_bonus: 'Усиление активной способности предмета', item_extra_charge: 'Дополнительный заряд предмета',
+    support_adjacent: 'Усиливает соседние примочки', support_all: 'Усиливает все примочки' };
+  let ABIL_KEYS = null;
+  /** Разбор названия примочки: «gyrocopter_flak_cannon_additional_targets» → иконка способности + «Flak Cannon: доп. цели». */
+  function affixInfo(key) {
+    if (AFX_SPECIAL[key]) { const it = Object.values(ITEMS).find((x) => x.k === 'dark_carnival_affix_' + key); return { img: it && it.img, title: AFX_SPECIAL[key] }; }
+    if (!ABIL_KEYS) ABIL_KEYS = Object.values(ABILS).filter((a) => a.k && a.t !== 1).sort((a, b) => b.k.length - a.k.length);
+    let base = null, rest = key;
+    if (key.startsWith('relic_') || key.startsWith('support_ability_')) {
+      const rk = key.replace('support_ability_', '');
+      const it = Object.values(ITEMS).filter((x) => x.k && x.k.startsWith('dark_carnival_relic_')).sort((a, b) => b.k.length - a.k.length).find((x) => rk.startsWith(x.k.replace('dark_carnival_', '') + '_') || rk.startsWith(x.k.replace('dark_carnival_', '')));
+      if (it) { base = { n: it.n, img: it.img }; rest = rk.slice(it.k.replace('dark_carnival_', '').length).replace(/^_/, ''); }
+    }
+    if (!base) { const a = ABIL_KEYS.find((x) => key.startsWith(x.k + '_') || key.replace('support_ability_', '').startsWith(x.k + '_')); if (a) { base = { n: a.n, img: a.img }; rest = key.replace('support_ability_', '').slice(a.k.length + 1); } }
+    const parts = rest.split('_').filter(Boolean);
+    const ab = parts.filter((w) => w.startsWith('Ability')).map((w) => AFX_WORDS[w] || w);
+    const words = parts.filter((w) => !w.startsWith('Ability')).map((w) => (w in AFX_WORDS ? AFX_WORDS[w] : w)).filter(Boolean);
+    const what = [ab.join(' и '), [...new Set(words)].join(' ')].filter(Boolean).join(', ');
+    return { img: base && base.img, title: base ? `${base.n}${what ? ': ' + what : ''}` : key.replace(/_/g, ' ') };
+  }
+  function affixHtml(p, m) {
+    let out = '';
+    if (p.af && p.af.length) out += `<section><h3>Примочки</h3><div class="affx">${p.af.map(([k, lv]) => { const a = affixInfo(k); return `<span class="afx lv${Math.min(5, lv)}" title="${esc(a.title)}, уровень ${lv}">${a.img ? `<img src="${src(a.img)}" alt="" onerror="this.remove()">` : ''}<span>${esc(a.title)}</span><b>${lv}</b></span>`; }).join('')}</div></section>`;
+    if (p.rl && p.rl.length) out += `<section><h3>Реликвии</h3><div class="affx">${p.rl.map((k) => { const it = Object.values(ITEMS).find((x) => x.k === 'dark_carnival_relic_' + k); return `<span class="afx relic">${it && it.img ? `<img src="${src(it.img)}" alt="" onerror="this.remove()">` : ''}<span>${esc(it ? it.n : k.replace(/_/g, ' '))}</span></span>`; }).join('')}</div></section>`;
+    if (!out && m.rs && m.ax === undefined) out = '<section><h3>Примочки и реликвии</h3><p class="mini-note">Появятся, когда сборщик прочитает запись этого матча.</p></section>';
+    return out;
   }
 
   // ================= ЛИЧНЫЙ КАБИНЕТ И РАНГ =================

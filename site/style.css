@@ -415,3 +415,4 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 .afx b { font: 600 12px/1 var(--ui, inherit); min-width: 18px; height: 18px; display: inline-grid; place-items: center; border-radius: 50%; color: #111; background: #9aa3ad; }
 .afx.lv2 b { background: #6fbf73; } .afx.lv3 b { background: #5b9be0; } .afx.lv4 b { background: #a979e0; } .afx.lv5 b { background: #e6b450; }
 .afx.relic { border-color: var(--brass); }
+.afx span { overflow-wrap: anywhere; }

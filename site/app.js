@@ -368,13 +368,14 @@
     multiplier: 'множитель', barrier: 'барьер', launch: 'запуск', defense: 'защита', tree: 'деревья', scale: 'масштаб', heal: 'лечение', healing: 'лечение', armor: 'броня',
     attack: 'атака', range: 'дальность', cooldown: 'перезарядка', count: 'количество', charges: 'заряды', max: 'макс.', min: 'мин.', interval: 'интервал', width: 'ширина',
     stun: 'оглушение', health: 'здоровье', hp: 'здоровье', crit: 'крит', critical: 'крит', agility: 'ловкость', strength: 'сила', intellect: 'интеллект', all: 'все', stats: 'атрибуты',
-    gold: 'золото', xp: 'опыт', revenants: 'призраков', souls: 'душ', units: 'существ', bounces: 'отскоков', jumps: 'прыжков', waves: 'волн', projectiles: 'снарядов', summons: 'призывов', wards: 'вардов', lifesteal: 'вампиризм', evasion: 'уклонение', magic: 'маг.', resistance: 'сопротивление', projectile: 'снаряда', count_: '', and: 'и', of: '', the: '' };
+    gold: 'золото', xp: 'опыт', reduction: 'снижение', increase: 'увеличение', revenants: 'призраков', souls: 'душ', units: 'существ', bounces: 'отскоков', jumps: 'прыжков', waves: 'волн', projectiles: 'снарядов', summons: 'призывов', wards: 'вардов', lifesteal: 'вампиризм', evasion: 'уклонение', magic: 'маг.', resistance: 'сопротивление', projectile: 'снаряда', count_: '', and: 'и', of: '', the: '' };
   const AFX_SPECIAL = { item_stat_bonus: 'Бонус к параметрам предмета', item_active_bonus: 'Усиление активной способности предмета', item_extra_charge: 'Дополнительный заряд предмета',
     support_adjacent: 'Усиливает соседние примочки', support_all: 'Усиливает все примочки' };
   let ABIL_KEYS = null;
   /** Разбор названия примочки: «gyrocopter_flak_cannon_additional_targets» → иконка способности + «Flak Cannon: доп. цели». */
   function affixInfo(key) {
     if (AFX_SPECIAL[key]) { const it = Object.values(ITEMS).find((x) => x.k === 'dark_carnival_affix_' + key); return { img: it && it.img, title: AFX_SPECIAL[key] }; }
+    if (key.startsWith('event_npc_')) { const [npc, ...r] = key.slice(10).split('_'); return { img: null, title: `Награда ${npc[0].toUpperCase() + npc.slice(1)}: ${r.map((w) => AFX_WORDS[w] || w).join(' ')}` }; }
     if (!ABIL_KEYS) ABIL_KEYS = Object.values(ABILS).filter((a) => a.k && a.t !== 1).sort((a, b) => b.k.length - a.k.length);
     let base = null, rest = key;
     if (key.startsWith('relic_') || key.startsWith('support_ability_')) {

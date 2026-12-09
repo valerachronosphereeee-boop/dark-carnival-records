@@ -681,7 +681,8 @@ function readDifficulty(m) {
     'if [ "$code" != 200 ] && [ "$code" != 206 ]; then echo "http$code"; exit 0; fi; ' +
     'if [ "$(head -c 3 /tmp/dc_$3.bz2)" = BZh ]; then python3 -c "$2" < /tmp/dc_$3.bz2 | "$4"; else "$4" < /tmp/dc_$3.bz2; fi; rm -f /tmp/dc_$3.bz2';
   return new Promise((resolve) => {
-    execFile('bash', ['-c', sh, '_', url, BZ_PREFIX, String(m.id), DIFF_TOOL], { timeout: 90_000, maxBuffer: 1 << 20 }, (err, out) => {
+    // timeout снимает всю группу процессов (curl, распаковку, чтение) — иначе зависший потомок держит сбор
+    execFile('timeout', ['-k', '5', '80', 'bash', '-c', sh, '_', url, BZ_PREFIX, String(m.id), DIFF_TOOL], { timeout: 100_000, maxBuffer: 1 << 20 }, (err, out) => {
       const t = String(out || '').trim().split('\n').pop();
       if (t === 'gone') return resolve({ gone: true });
       const v = Number(t);
@@ -702,7 +703,7 @@ function readItems(m) {
     'if [ "$code" != 200 ]; then echo "http$code"; rm -f $f; exit 0; fi; ' +
     'if [ "$(head -c 3 $f)" = BZh ]; then python3 -c "$2" < $f | "$4"; else "$4" < $f; fi; rm -f $f';
   return new Promise((resolve) => {
-    execFile('bash', ['-c', sh, '_', url, BZ_PREFIX, String(m.id), ITEMS_TOOL], { timeout: 330_000, maxBuffer: 8 << 20 }, (err, out) => {
+    execFile('timeout', ['-k', '5', '280', 'bash', '-c', sh, '_', url, BZ_PREFIX, String(m.id), ITEMS_TOOL], { timeout: 300_000, maxBuffer: 8 << 20 }, (err, out) => {
       const t = String(out || '').trim().split('\n').pop();
       if (t === 'gone') return resolve({ gone: true });
       try { const j = JSON.parse(t); if (j.players && j.players.length) return resolve({ j }); resolve({ fail: j.error || 'пустой ответ' }); } catch { resolve({ fail: err ? err.message : t.slice(0, 80) || 'нет ответа' }); }
@@ -850,8 +851,10 @@ async function runOnce(cfg, store, minutes) {
     candidatePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('кандидаты: ошибка —', e.message); if (e.fatal) throw e; }),
     sequencePass(cfg, store, deadline).then((x) => { b += x; }).catch((e) => { log('скан матчей: ошибка —', e.message); if (e.fatal) throw e; }),
   ]);
-  await Promise.all([side, main]);
-  await resolveNames(cfg, store).catch((e) => log('ники: ошибка —', e.message));
+  // ждём все проходы, но не дольше полутора минут после срока: результат важнее, чем одна недочитанная запись
+  const late = await Promise.race([Promise.all([side, main]).then(() => false), sleep(Math.max(0, deadline + 90_000 - Date.now())).then(() => true)]);
+  if (late) log('часть проходов не успела закончиться к сроку — сохраняю то, что есть');
+  await Promise.race([resolveNames(cfg, store).catch((e) => log('ники: ошибка —', e.message)), sleep(60_000)]);
   store.save(cfg, true);
   const behind = !store.state.backfillDone || (store.state.scanTime || 0) < Date.now() / 1000 - 3600;
   log(`готово: +${a + b} побед, в рекордах ${store.matches.length}, кандидатов осталось ${(store.state.cand || []).length}` +
@@ -878,6 +881,6 @@ if (require.main === module) {
         const r = await runOnce(cfg, store, minutes).catch((e) => log('ошибка:', e.message));
         await sleep(r && r.behind ? 3000 : cfg.loopPauseMinutes * 60_000);
       }
-    } else await runOnce(cfg, store, minutes);
+    } else { await runOnce(cfg, store, minutes); process.exit(0); }   // не ждём незакрытые запросы и процессы
   })().catch((e) => { console.error(e); process.exit(1); });
 }

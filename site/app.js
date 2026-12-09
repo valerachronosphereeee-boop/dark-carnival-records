@@ -277,6 +277,10 @@
     main.innerHTML = `<div class="wrap page"><a class="back" href="#/">‹ К рекордам</a><p class="muted">Загружаю забег ${id}…</p></div>`;
     let m = DATA.matches.find((x) => x.id === id);
     let inBase = !!m, raw = null;
+    if (m && m.dx && !m.dl) {   // подробности матча лежат отдельным файлом
+      try { const d = await getJSON(`data/m/${id}.json`); m.p.forEach((p, i) => Object.assign(p, (d.p || [])[i] || {})); } catch { /* нет файла — возьмём из OpenDota */ }
+      m.dl = 1;
+    }
     if (!m || m.px === undefined || !m.p.some((p) => p.pl)) {
       raw = LIVE.get(id) || (await fetchOD(id));
       if (raw && !raw.error && raw.players) {

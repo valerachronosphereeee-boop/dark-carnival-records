@@ -78,6 +78,7 @@ jobs:
       - name: Собрать новые забеги (около 22 минут)
         id: collect
         if: github.event_name != 'push'
+        timeout-minutes: 26
         env:
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
         run: |
@@ -85,7 +86,7 @@ jobs:
           node collector/collect.js --minutes 22
 
       - name: Сохранить данные в ветку data
-        if: github.event_name != 'push' || env.SEEDED == '1'
+        if: ${{ !cancelled() && (github.event_name != 'push' || env.SEEDED == '1') }}
         run: |
           rm -rf /tmp/store && mkdir -p /tmp/store/site/data
           cp -r data /tmp/store/ 2>/dev/null || true
@@ -102,18 +103,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/configure-pages@v5
+        if: ${{ !cancelled() }}
 
       - uses: actions/upload-pages-artifact@v3
+        if: ${{ !cancelled() }}
         with:
           path: site
 
       - id: deploy
+        if: ${{ !cancelled() }}
         uses: actions/deploy-pages@v4
 
       # GitHub часто задерживает запуски по расписанию — поэтому каждый сбор сам запускает следующий.
       # Сбой публикации на GitHub Pages цепочку не обрывает: важно только, что сам сбор прошёл.
       - name: Запустить следующий сбор
-        if: ${{ !cancelled() && github.event_name != 'push' && steps.collect.outcome == 'success' }}
+        if: ${{ !cancelled() && github.event_name != 'push' && steps.collect.outcome != 'skipped' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run collect.yml --ref main -R "$GITHUB_REPOSITORY" || echo "::warning::Не удалось запустить следующий сбор"

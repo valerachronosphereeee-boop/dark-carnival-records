@@ -90,6 +90,7 @@ jobs:
           rm -rf /tmp/store && mkdir -p /tmp/store/site/data
           cp -r data /tmp/store/ 2>/dev/null || true
           cp site/data/records.json site/data/hero_stats.json site/data/leaderboard.json site/data/diff.json /tmp/store/site/data/ 2>/dev/null || true
+          [ -d site/data/m ] && cp -r site/data/m /tmp/store/site/data/ || true
           cd /tmp/store
           git init -q -b data
           git config user.name "records-bot"

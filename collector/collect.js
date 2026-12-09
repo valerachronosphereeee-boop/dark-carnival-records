@@ -23,6 +23,8 @@ const HERO_OUT = path.join(ROOT, 'site', 'data', 'hero_stats.json');
 const LB_OUT = path.join(ROOT, 'site', 'data', 'leaderboard.json');
 const LB_TOP = 1000;          // сколько игроков в таблице лидеров
 const DIFF_OUT = path.join(ROOT, 'site', 'data', 'diff.json');   // известная сложность матчей — для кабинета
+const DETAIL_DIR = path.join(ROOT, 'site', 'data', 'm');   // подробности матча (покупки, прокачка, примочки) — отдельным файлом на матч
+const DETAIL_KEYS = ['pl', 'ab', 'bp', 'af', 'rl'];
 const LB_OD_PER_RUN = 150;     // сколько игроков за запуск пересчитывать по полной истории на OpenDota
 const LB_REFRESH_S = 12 * 3600; // игроков из топа перепроверяем не реже, чем раз в 12 часов
 const OD_PROJ = ['hero_id', 'duration', 'radiant_win', 'player_slot', 'start_time', 'deaths', 'gold_per_min', 'xp_per_min', 'last_hits', 'hero_healing', 'level'];
@@ -234,6 +236,15 @@ class Store {
     });
     this.lbSavedAt = Date.now();
   }
+  /** Подробности матчей отдельными файлами: сайт грузит их только на странице матча. */
+  writeDetails() {
+    fs.rmSync(DETAIL_DIR, { recursive: true, force: true });
+    fs.mkdirSync(DETAIL_DIR, { recursive: true });
+    for (const m of this.matches) {
+      const d = m.p.map((x) => { const o = {}; for (const k of DETAIL_KEYS) if (x[k] !== undefined) o[k] = x[k]; return o; });
+      if (d.some((o) => Object.keys(o).length)) fs.writeFileSync(path.join(DETAIL_DIR, m.id + '.json'), JSON.stringify({ p: d }));
+    }
+  }
   save(cfg, final) {
     this.saveHeroStats();
     const now = Math.floor(Date.now() / 1000);
@@ -264,8 +275,14 @@ class Store {
         liveTime: (s.ranges || []).filter((r) => r.to == null).map((r) => r.t)[0] || 0,
       },
       names: used,
-      matches: this.matches,
+      // тяжёлые подробности (покупки, прокачка, примочки) — в data/m/<id>.json, в общем файле только флаг dx
+      matches: this.matches.map((m) => {
+        let dx = 0;
+        const p = m.p.map((x) => { const q = { ...x }; for (const k of DETAIL_KEYS) if (k in q) { delete q[k]; dx = 1; } return q; });
+        return dx ? { ...m, p, dx: 1 } : m;
+      }),
     });
+    if (final) this.writeDetails();
   }
 }
 
@@ -675,7 +692,8 @@ function readDifficulty(m) {
 
 // ---------------- примочки и реликвии: полная запись матча ----------------
 const ITEMS_TOOL = path.join(ROOT, 'tools', 'difficulty', 'target', 'release', 'dcitems');
-const ITEMS_PER_RUN = 6;
+const ITEMS_PER_RUN = 30;      // записей за один проход
+const ITEMS_PARALLEL = 3;      // сколько записей читаем одновременно
 /** Скачать полную запись (~20 МБ) и прочитать примочки, реликвии и SteamID игроков. */
 function readItems(m) {
   const url = `http://replay${m.rs[0]}.valve.net/570/${m.id}_${m.rs[1]}.dem.bz2`;
@@ -698,11 +716,11 @@ async function itemsPass(cfg, store, deadline) {
   const D = (store.state.items = store.state.items || { fails: {} });
   const todo = store.matches.filter((m) => m.ax === undefined && m.rs).sort((a, b) => a.d - b.d).slice(0, ITEMS_PER_RUN);
   let got = 0;
-  for (const m of todo) {
-    if (Date.now() > deadline - 330_000) break;
+  const queue = [...todo];
+  const one = async (m) => {
     const r = await readItems(m);
-    if (r.gone) { m.ax = -2; continue; }
-    if (!r.j) { if ((D.fails[m.id] = (D.fails[m.id] || 0) + 1) >= 2) { m.ax = -1; log(`примочки ${m.id}: не читаются (${r.fail})`); } continue; }
+    if (r.gone) { m.ax = -2; return; }
+    if (!r.j) { if ((D.fails[m.id] = (D.fails[m.id] || 0) + 1) >= 2) { m.ax = -1; log(`примочки ${m.id}: не читаются (${r.fail})`); } return; }
     const byHero = new Map(r.j.players.map((x) => [x.hero.replace('npc_dota_hero_', ''), x]));
     for (const p of m.p) {
       const x = byHero.get(heroShort(p.h));
@@ -713,7 +731,10 @@ async function itemsPass(cfg, store, deadline) {
       if (!p.a && acc > 0) p.hx = hiddenTag(acc, cfg);
     }
     m.ax = 1; got++;
-  }
+  };
+  await Promise.all(Array.from({ length: ITEMS_PARALLEL }, async () => {
+    while (queue.length && Date.now() < deadline - 330_000) await one(queue.shift());
+  }));
   if (got) log(`примочки и реликвии: прочитано ${got} записей, всего ${store.matches.filter((m) => m.ax === 1).length} из ${store.matches.length}`);
   return got;
 }

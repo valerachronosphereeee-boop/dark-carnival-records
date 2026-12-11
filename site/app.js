@@ -122,6 +122,7 @@
     else if (parts[0] === 'p' && Number(parts[1])) { setNav(meGet() === Number(parts[1]) ? 'me' : ''); await viewPlayer(main, Number(parts[1])); }
     else if (parts[0] === 'rank') { setNav('me'); viewRankInfo(main); }
     else if (parts[0] === 'top') { setNav('top'); await viewTop(main, q); }
+    else if (parts[0] === 'roshan') { setNav('roshan'); await viewRoshan(main, q); }
     else { setNav('records'); viewRecords(main, parts[0] === 'r' ? parts[1] : null, q); }
     renderFooter();
   }
@@ -133,6 +134,199 @@
     bits.push(`в базе рекордов ${num(DATA.matches.length)} пройденных забегов`);
     if (m.parsedCount) bits.push(`разобрано записей матчей: ${num(m.parsedCount)}`);
     $('#updated').textContent = bits.join(', ') + '.';
+  }
+
+  // ================= БЕЙБИ РОШАН =================
+  // Курьер дают за «Короля кукол» (5-я сложность) или выше на каждом герое режима. Сложности появились 9 декабря.
+  const ROSH_FROM = 1796853600;   // 2026-12-09 21:20 UTC — вышли «Король кукол» и новые герои
+  const ROSH_REPO = 'valerachronosphereeee-boop/dark-carnival-records';
+  let ROSH_MODEL = null, ROSH_TEAM = null;
+  const plural = (n, one, few, many) => { const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 10 || b >= 20) ? few : many; };
+  const roshOvGet = () => { try { return JSON.parse(localStorage.getItem('dc_rosh_ov') || '{}'); } catch { return {}; } };
+  const roshOvSet = (v) => { try { localStorage.setItem('dc_rosh_ov', JSON.stringify(v)); } catch { /* нет места */ } };
+  const roshPlanGet = (k) => { try { return JSON.parse(localStorage.getItem('dc_rosh_plan_' + k) || 'null'); } catch { return null; } };
+  const roshPlanSet = (k, v) => { try { localStorage.setItem('dc_rosh_plan_' + k, JSON.stringify(v)); } catch { /* нет места */ } };
+
+  /** Статус героев игрока: ok — «Король кукол» пройден, maybe — победа есть, сложность ещё не проверена, todo — нет. */
+  function roshStatus(P, heroes, ov, unknownAsDone) {
+    const st = {};
+    for (const h of heroes) st[h] = 'todo';
+    if (P && P.runs) for (const r of P.runs) {
+      if (!r.completed || r.t < ROSH_FROM || !(r.h in st)) continue;
+      if (r.df >= 5) st[r.h] = 'ok';
+      else if (r.df == null && st[r.h] !== 'ok') st[r.h] = 'maybe';
+    }
+    const res = {};
+    for (const h of heroes) {
+      const o = ov[h];
+      const auto = st[h];
+      const done = o === 1 ? true : o === 0 ? false : auto === 'ok' || (unknownAsDone && auto === 'maybe');
+      res[h] = { auto, o, done };
+    }
+    return res;
+  }
+
+  async function viewRoshan(main, q) {
+    main.innerHTML = `<div class="wrap page"><p class="muted">Загружаю драфт…</p></div>`;
+    if (!ROSH_MODEL) ROSH_MODEL = await getJSON('data/draft_model.json').catch(() => null);
+    ROSH_TEAM = await getJSON('data/team.json').catch(() => ROSH_TEAM || { players: [], seen: {}, pending: {} });
+    if (!ROSH_MODEL || !window.DCDraft) { main.innerHTML = `<div class="wrap page"><div class="empty"><b>Драфт пока недоступен</b>Модель силы героев ещё не собрана. Загляните через полчаса.</div></div>`; return; }
+    const M = DCDraft.prepare(ROSH_MODEL);
+    const heroes = M.heroes;
+    const ids = String(q.get('p') || '').split(',').map((x) => Number(x) || 0).concat([0, 0, 0, 0]).slice(0, 4);
+    const unknownAsDone = q.get('u') === '1';
+    const teamKey = ids.join('-');
+
+    // форма команды рисуется сразу, игроки догружаются
+    const form = `<form id="roshform" class="rosh-form">
+        ${ids.map((a, i) => `<label><span>Позиция ${i + 1}</span><input class="inp" name="p${i}" autocomplete="off" value="${a || ''}" placeholder="Friend ID или ссылка на профиль"></label>`).join('')}
+        <button class="btn" type="submit">Собрать команду</button>
+      </form>`;
+    main.innerHTML = `<div class="wrap page rosh">
+      <h1 class="rosh-h1">Бейби Рошан</h1>
+      <p class="lead">Курьер Cosmic Chaos Baby Roshan выдают, когда пройдёшь «Короля кукол» (5-я сложность) или сложнее на каждом из ${heroes.length} ${plural(heroes.length, 'героя', 'героев', 'героев')} режима. Значит, команде из четырёх нужна ${heroes.length} ${plural(heroes.length, 'игра', 'игры', 'игр')}: у каждого игрока свои ${heroes.length} ${plural(heroes.length, 'герой', 'героя', 'героев')} без повторов, а в одной игре все четверо разные.</p>
+      ${form}
+      <p class="muted rosh-note">Вставьте Friend ID (число под аватаркой в профиле Dota 2), SteamID64 или ссылку на профиль Steam, OpenDota или Dotabuff. Пустая позиция — игрок, которому нужны все герои.</p>
+      <div id="roshbody"><p class="muted">Собираю забеги игроков…</p></div>
+    </div>`;
+    $('#roshform').onsubmit = (e) => {
+      e.preventDefault();
+      const f = e.target, out = [], bad = [];
+      for (let i = 0; i < 4; i++) {
+        const v = f['p' + i].value.trim();
+        if (!v) { out.push(0); continue; }
+        const a = parseAccount(v);
+        if (typeof a === 'number' && a > 0) out.push(a); else { out.push(0); bad.push(i + 1); }
+      }
+      if (bad.length) { $('#roshbody').innerHTML = `<div class="empty"><b>Не получилось распознать профиль</b>Позиция ${bad.join(', ')}: нужна ссылка с цифрами или Friend ID. Короткая ссылка Steam вида …/id/ник не подойдёт.</div>`; return; }
+      go('#/roshan?p=' + out.join(',') + (unknownAsDone ? '&u=1' : ''));
+    };
+
+    // игроки
+    const players = await Promise.all(ids.map(async (a) => {
+      if (!a) return { a: 0 };
+      try { return { a, P: await loadPlayer(a) }; } catch (e) { return { a, err: e }; }
+    }));
+    const ov = roshOvGet();
+    for (const p of players) {
+      p.name = p.a ? (p.P && p.P.prof && p.P.prof.personaname) || DATA.names[p.a] || 'Игрок ' + p.a : '';
+      p.st = roshStatus(p.P, heroes, (p.a && ov[p.a]) || {}, unknownAsDone);
+      p.need = p.a ? heroes.filter((h) => !p.st[h].done) : null;
+    }
+    const needSig = JSON.stringify(players.map((p) => p.need));
+    let plan = roshPlanGet(teamKey);
+    const stale = plan && plan.sig !== needSig;
+    if (!plan || q.get('rebuild') === '1') {
+      const r = DCDraft.build(M, players.map((p) => p.need));
+      plan = { sig: needSig, at: Date.now(), games: r.games.map((g) => ({ s: g.slots.map((x) => [x.h, x.free ? 1 : 0]), z: g.z, dz: g.dz, st: g.strong, done: 0 })) };
+      roshPlanSet(teamKey, plan);
+      if (q.get('rebuild') === '1') { history.replaceState(null, '', '#/roshan?p=' + ids.join(',') + (unknownAsDone ? '&u=1' : '')); }
+    }
+    renderRoshBody(M, players, plan, { teamKey, ids, unknownAsDone, stale });
+  }
+
+  function renderRoshBody(M, players, plan, ctx) {
+    const heroes = M.heroes;
+    const strongCut = Math.ceil(M.n / 2);
+    const isStrong = (h) => M.rank[M.idx.get(h)] < strongCut;
+    const T = ROSH_TEAM || { players: [], seen: {}, pending: {} };
+    const tracked = new Set((T.players || []).map(Number));
+    const named = players.filter((p) => p.a);
+    const icon = (h) => (H[h] ? `<img loading="lazy" src="${CDN}${H[h].img}" alt="" onerror="__noimg(this)">` : '<div class="noimg">?</div>');
+    const pLabel = (p, i) => (p.a ? `<a href="#/p/${p.a}">${esc(p.name)}</a>` : `<span class="muted">не указан</span>`);
+
+    // ---- прогресс игроков ----
+    const stTxt = { ok: '«Король кукол» пройден', maybe: 'Есть победа, сложность ещё не проверена', todo: 'Не пройден' };
+    const prog = named.length ? `<section class="rosh-sec"><h2>Прогресс игроков</h2>
+      <p class="muted">Нажмите на героя, чтобы поправить вручную: пройден → не пройден → как определил сайт.</p>
+      <label class="rosh-chk"><input type="checkbox" id="roshunk" ${ctx.unknownAsDone ? 'checked' : ''}> Считать пройденными победы с непроверенной сложностью</label>
+      ${players.map((p, i) => {
+        if (!p.a) return '';
+        if (p.err) return `<div class="rosh-player"><div class="rosh-ph"><b>Позиция ${i + 1}</b> ${pLabel(p)}</div><p class="me-err">${odErrText(p.err)}</p></div>`;
+        const vals = heroes.map((h) => p.st[h]);
+        const ok = vals.filter((x) => x.done).length, maybe = vals.filter((x) => !x.done && x.auto === 'maybe').length;
+        const tr = tracked.has(p.a) ? `<span class="rosh-tr on" data-tip="Сайт сам проверяет сложность побед этого игрока|${T.seen && T.seen[p.a] ? 'последняя проверка ' + new Date(T.seen[p.a] * 1000).toLocaleString('ru-RU') : 'проверка скоро начнётся'}${T.pending && T.pending[p.a] ? ', в очереди побед: ' + T.pending[p.a] : ''}">проверяется</span>` : `<span class="rosh-tr" data-tip="Сложность побед этого игрока сайт пока не проверяет — отправьте заявку ниже">не проверяется</span>`;
+        const grid = heroes.slice().sort((x, y) => heroName(x).localeCompare(heroName(y))).map((h) => {
+          const s = p.st[h], cls = s.done ? 'ok' : s.auto === 'maybe' ? 'maybe' : 'todo';
+          const how = s.o === 1 ? 'отмечено вручную: пройден' : s.o === 0 ? 'отмечено вручную: не пройден' : stTxt[s.auto];
+          return `<button type="button" class="rh ${cls} ${s.o != null ? 'man' : ''}" data-a="${p.a}" data-h="${h}" data-tip="${esc(heroName(h))}|${esc(how)}">${icon(h)}</button>`;
+        }).join('');
+        return `<div class="rosh-player"><div class="rosh-ph"><b>Позиция ${i + 1}</b> ${pLabel(p)} ${tr}<span class="rosh-cnt">пройдено <b>${ok}</b> из ${heroes.length}${maybe ? `, не проверено ${maybe}` : ''}</span></div><div class="rh-grid">${grid}</div></div>`;
+      }).join('')}
+      <div class="rosh-legend"><span><i class="rh-dot ok"></i>пройден</span><span><i class="rh-dot maybe"></i>победа есть, сложность не проверена</span><span><i class="rh-dot todo"></i>не пройден</span></div>
+      ${named.some((p) => !tracked.has(p.a)) ? roshTrackBox(named.map((p) => p.a)) : ''}
+    </section>` : '';
+
+    // ---- драфт ----
+    const games = plan.games;
+    const left = games.filter((g) => !g.done).length;
+    const grade = (g) => (g.dz > 0.12 ? ['strong', 'Сильный состав'] : g.dz < -0.12 ? ['hard', 'Тяжёлый состав'] : ['mid', 'Ровный состав']);
+    const draft = games.length ? `<section class="rosh-sec"><div class="rosh-dh"><h2>Драфт: ${games.length} ${plural(games.length, 'игра', 'игры', 'игр')}${left < games.length ? `, осталось ${left}` : ''}</h2>
+        <button class="btn ghost" type="button" id="roshre">Перестроить драфт</button></div>
+      ${ctx.stale ? '<p class="rosh-warn">С момента построения у игроков изменился список пройденных героев — нажмите «Перестроить драфт», чтобы убрать лишние игры.</p>' : ''}
+      <p class="muted">Строка — игрок, столбец — игра. У каждого игрока все герои разные, в каждой игре тоже. В каждой игре минимум два сильных героя (отмечены точкой) прикрывают слабых. Игры идут от самых лёгких составов к самым тяжёлым. «Любой» — герой у игрока уже пройден, сайт советует, кого взять в помощь.</p>
+      <div class="draft-wrap"><table class="draft"><thead><tr><th></th>${games.map((g, k) => { const [c, t] = grade(g); return `<th class="${g.done ? 'done' : ''}"><div class="dg-n">Игра ${k + 1}</div><div class="dg-g ${c}" data-tip="${t}|оценка шанса по всем сложностям: ${Math.round(DCDraft.sig(g.z) * 100)}%">${t.split(' ')[0]}</div></th>`; }).join('')}</tr></thead>
+      <tbody>${[0, 1, 2, 3].map((i) => `<tr><th>${i + 1}. ${players[i].a ? esc(players[i].name) : `<span class="muted">позиция ${i + 1}</span>`}</th>${games.map((g) => { const [h, free] = g.s[i]; return `<td class="${g.done ? 'done' : ''} ${free ? 'free' : ''}"><div class="dc" data-tip="${esc(heroName(h))}|${free ? 'у игрока уже пройден — любой герой, совет: этот' : isStrong(h) ? 'сильный герой' : 'слабее среднего'}">${icon(h)}${isStrong(h) ? '<i class="sd"></i>' : ''}<span>${free ? `любой<small>совет: ${esc(heroName(h))}</small>` : esc(heroName(h))}</span></div></td>`; }).join('')}</tr>`).join('')}</tbody>
+      <tfoot><tr><th>Сыграно</th>${games.map((g, k) => `<td><label class="dg-done"><input type="checkbox" data-g="${k}" ${g.done ? 'checked' : ''}> пройдена</label></td>`).join('')}</tr></tfoot></table></div>
+    </section>` : `<section class="rosh-sec"><div class="empty"><b>Все герои пройдены</b>Курьер должен быть у каждого в команде.</div></section>`;
+
+    // ---- сила героев и связки ----
+    const ord = heroes.slice().sort((a, b) => M.rank[M.idx.get(a)] - M.rank[M.idx.get(b)]);
+    const pw = (h) => M.power[M.idx.get(h)];
+    const pmax = Math.max(...ord.map(pw)), pmin = Math.min(...ord.map(pw));
+    const hrow = (h) => { const v = ROSH_MODEL.h[h]; return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a><div class="rp-bar"><i style="width:${Math.round(8 + 92 * (pw(h) - pmin) / (pmax - pmin || 1))}%"></i></div><span class="rp-wr" data-tip="Побед во всех забегах с обновления|${num(v[1])} забегов">${(v[2] / v[1] * 100).toFixed(1)}%</span></div>`; };
+    const pr = DCDraft.pairs(M);
+    const base = M.avgZ;
+    const pd = (v) => { const d = (DCDraft.sig(base + v) - DCDraft.sig(base)) * 100; return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
+    const prow = (x) => `<div class="pp-row">${icon(x[0])}${icon(x[1])}<span>${esc(heroName(x[0]))} + ${esc(heroName(x[1]))}</span><b class="${x[2] > 0 ? 'up' : 'down'}">${pd(x[2])}</b></div>`;
+    const mAt = ROSH_MODEL.at ? new Date(ROSH_MODEL.at * 1000).toLocaleString('ru-RU') : '';
+    const power = `<section class="rosh-sec rosh-power"><h2>Сила героев и связки</h2>
+      <p class="muted">Посчитано по ${num(ROSH_MODEL.runs)} забегам всех игроков с выхода обновления (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}). Сила героя очищена от влияния напарников: учитывается, с кем он обычно играет. Процент у связки — насколько пара поднимает шанс победы сверх силы самих героев.</p>
+      <div class="rp-cols"><div><h3>Сильные</h3>${ord.slice(0, strongCut).map(hrow).join('')}</div><div><h3>Слабее среднего</h3>${ord.slice(strongCut).map(hrow).join('')}</div>
+      <div><h3>Лучшие связки</h3>${pr.slice(0, 12).map(prow).join('')}<h3>Худшие связки</h3>${pr.slice(-8).reverse().map(prow).join('')}</div></div>
+    </section>`;
+
+    $('#roshbody').innerHTML = prog + draft + power;
+
+    // ---- обработчики ----
+    $('#roshbody').onclick = (e) => {
+      const b = e.target.closest('.rh');
+      if (!b) return;
+      const a = Number(b.dataset.a), h = Number(b.dataset.h), o = roshOvGet();
+      const cur = o[a] && o[a][h];
+      o[a] = o[a] || {};
+      if (cur === undefined) o[a][h] = 1; else if (cur === 1) o[a][h] = 0; else delete o[a][h];
+      roshOvSet(o);
+      render();
+    };
+    const unk = $('#roshunk');
+    if (unk) unk.onchange = () => go('#/roshan?p=' + ctx.ids.join(',') + (unk.checked ? '&u=1' : ''));
+    const re = $('#roshre');
+    if (re) re.onclick = () => go('#/roshan?p=' + ctx.ids.join(',') + (ctx.unknownAsDone ? '&u=1' : '') + '&rebuild=1');
+    document.querySelectorAll('.dg-done input').forEach((c) => {
+      c.onchange = () => {
+        const g = plan.games[Number(c.dataset.g)];
+        g.done = c.checked ? 1 : 0;
+        // отметка «игра пройдена» = у каждого указанного игрока его герой из этой игры пройден
+        const o = roshOvGet();
+        g.s.forEach(([h, free], i) => { const a = ctx.ids[i]; if (!a || free) return; o[a] = o[a] || {}; if (g.done) o[a][h] = 1; else delete o[a][h]; });
+        roshOvSet(o);
+        plan.sig = JSON.stringify(players.map((p) => (p.a ? heroes.filter((h) => !(o[p.a] && o[p.a][h] === 1) && !p.st[h].done) : null)));
+        roshPlanSet(ctx.teamKey, plan);
+        c.closest('table').querySelectorAll(`tr > :nth-child(${Number(c.dataset.g) + 2})`).forEach((x) => x.classList.toggle('done', !!g.done));
+      };
+    });
+  }
+
+  /** Заявка на проверку сложности: сложность есть только в записи матча, её читает сборщик. */
+  function roshTrackBox(accs) {
+    const title = 'Команда: ' + accs.join(', ');
+    const body = 'Проверить сложность побед для вкладки «Бейби Рошан».\nИгроки (Friend ID): ' + accs.join(', ') + '\n\nЗаявку можно закрыть, когда курьер получен.';
+    const url = `https://github.com/${ROSH_REPO}/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+    return `<div class="me-help rosh-track"><b>Как сайт узнаёт, на какой сложности была победа</b>
+      <p>В общих данных матча сложности нет — она записана только в записи матча (реплее). Сборщик сайта умеет её читать, но только для тех, кого попросили проверить. Отправьте заявку — дальше всё само: примерно раз в полчаса сайт берёт новые победы игроков, читает сложность и отмечает героев.</p>
+      <p><a class="btn" href="${url}" target="_blank" rel="noopener">Отправить заявку на проверку</a></p>
+      <p>Откроется GitHub с готовым текстом — нужна учётная запись GitHub, останется нажать «Create». Записи матчей Valve хранит около двух недель, поэтому старые победы может не получиться проверить — их можно отметить вручную.</p></div>`;
   }
 
   // ================= РЕКОРДЫ =================

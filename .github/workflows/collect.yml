@@ -13,6 +13,7 @@ permissions:
   pages: write
   id-token: write
   actions: write
+  issues: read
 
 # публикация после правки сайта (push) не ждёт 22-минутный сбор: у неё своя очередь, и новая публикация отменяет старую
 concurrency:
@@ -81,6 +82,7 @@ jobs:
         timeout-minutes: 26
         env:
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$STEAM_API_KEY" ]; then echo "::warning::Нет секрета STEAM_API_KEY — сбор пропущен"; exit 0; fi
           node collector/collect.js --minutes 22
@@ -90,7 +92,7 @@ jobs:
         run: |
           rm -rf /tmp/store && mkdir -p /tmp/store/site/data
           cp -r data /tmp/store/ 2>/dev/null || true
-          cp site/data/records.json site/data/hero_stats.json site/data/leaderboard.json site/data/diff.json /tmp/store/site/data/ 2>/dev/null || true
+          cp site/data/records.json site/data/hero_stats.json site/data/leaderboard.json site/data/diff.json site/data/team.json site/data/draft_model.json /tmp/store/site/data/ 2>/dev/null || true
           [ -d site/data/m ] && cp -r site/data/m /tmp/store/site/data/ || true
           cd /tmp/store
           git init -q -b data

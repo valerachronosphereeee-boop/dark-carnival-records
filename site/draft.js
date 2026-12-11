@@ -5,6 +5,11 @@
   'use strict';
 
   const sig = (z) => 1 / (1 + Math.exp(-z));
+  // 31 герой режима (scripts/npc/herolist.txt события) — всё остальное в данных считаем мусором
+  const EVENT_HEROES = [2, 5, 9, 21, 23, 25, 35, 40, 50, 55, 70, 71, 72, 74, 90, 95, 98, 104, 105, 111, 113, 123, 126, 128, 129, 135, 136, 138, 145, 150, 155];
+  const EVENT_SET = new Set(EVENT_HEROES);
+  // открыты с самого начала (остальные покупаются за 100 шестерёнок)
+  const STARTERS = [55, 104, 98, 23, 25, 5, 72, 123];
   // модель обучена на всех сложностях; «Король кукол» тяжелее — сдвигаем шанс вниз, чтобы слабые составы штрафовались сильнее
   const HARD_SHIFT = -0.7;
 
@@ -17,7 +22,7 @@
 
   /** Подготовка модели: список героев, сила, таблица пар. */
   function prepare(model) {
-    const heroes = Object.keys(model.h).map(Number).sort((a, b) => a - b);
+    const heroes = Object.keys(model.h).map(Number).filter((h) => EVENT_SET.has(h)).sort((a, b) => a - b);
     const idx = new Map(heroes.map((h, i) => [h, i]));
     const n = heroes.length;
     const s = heroes.map((h) => model.h[h][0]);
@@ -49,6 +54,9 @@
   function build(M, need, opts) {
     opts = opts || {};
     const P = need.length;
+    // закрытые герои: в первой игре их взять нельзя; после каждой победы можно открыть одного
+    const locked = (opts.locked || []).map((l) => new Set((l || []).filter((h) => M.idx.has(h)).map((h) => M.idx.get(h))));
+    const isLocked = (i, h) => !!(locked[i] && locked[i].has(h));
     const rows = need.map((list) => (list == null ? M.heroes.slice() : list.filter((h) => M.idx.has(h))).map((h) => M.idx.get(h)));
     const G = Math.max(0, ...rows.map((r) => r.length));
     if (!G) return { games: [], G: 0 };
@@ -63,7 +71,7 @@
         if (out[k] !== -1) continue;
         let best = -1, bz = -Infinity;
         for (let i = 0; i < M.n; i++) {
-          if (out.includes(i)) continue;
+          if (out.includes(i) || isLocked(k, i)) continue;
           let z = M.s[i];
           for (const j of out) if (j >= 0) z += M.c[i * M.n + j];
           if (z > bz) { bz = z; best = i; }
@@ -81,6 +89,8 @@
       const full = fill(ids);
       const z = teamZ(M, full) + HARD_SHIFT;
       let cost = 1 / sig(z) + dup * 60;
+      // первая игра (столбец 0) — только открытые герои
+      if (g === 0) for (let i = 0; i < P; i++) if (ids[i] >= 0 && isLocked(i, ids[i])) cost += 25;
       // правило «два сильных на игру»: меньше двух — штраф
       const strong = full.filter(isStrong).length;
       if (strong < 2) cost += (2 - strong) * 1.5;
@@ -120,12 +130,15 @@
         slots: full.map((h, i) => ({ h: M.heroes[h], free: ids[i] === -1 })),
         z, p: sig(z), dz: z - M.avgZ,
         strong: full.filter(isStrong).length,
+        first: g === 0 && locked.some((l) => l.size),
+        lockedFirst: g === 0 ? ids.map((h, i) => (h >= 0 && isLocked(i, h) ? i : -1)).filter((i) => i >= 0) : [],
         bad: new Set(ids.filter((x) => x >= 0)).size !== ids.filter((x) => x >= 0).length,
       });
     }
-    // по порядку: от самых сильных составов к самым тяжёлым
+    // по порядку: если есть закрытые герои — сначала игра только на открытых, дальше от сильных составов к тяжёлым
+    const head = locked.some((l) => l.size) ? games.splice(0, 1) : [];
     games.sort((a, b) => b.z - a.z);
-    return { games, G };
+    return { games: head.concat(games), G };
   }
 
   /** Лучшие и худшие связки (относительно средней пары). */
@@ -140,7 +153,7 @@
    * Логистическая регрессия: шанс победы = база + сила каждого героя + прибавка за каждую пару.
    */
   function fit(rows, iters) {
-    rows = rows.filter((r) => r.t.length === 4 && new Set(r.t).size === 4 && r.n > 0);
+    rows = rows.filter((r) => r.t.length === 4 && new Set(r.t).size === 4 && r.n > 0 && r.t.every((h) => EVENT_SET.has(h)));
     const H = [...new Set(rows.flatMap((r) => r.t))].sort((a, b) => a - b);
     const hi = new Map(H.map((h, i) => [h, i])), n = H.length;
     const pi = (a, b) => { const i = hi.get(a), j = hi.get(b); return i < j ? i * n + j : j * n + i; };
@@ -176,7 +189,10 @@
     return out;
   }
 
-  const api = { prepare, build, teamZ, pairs, sig, fit };
+  /** Сила состава из готового списка героев (для правок драфта вручную). */
+  function gameZ(M, heroIds) { return teamZ(M, heroIds.filter((h) => M.idx.has(h)).map((h) => M.idx.get(h))); }
+
+  const api = { prepare, build, teamZ, gameZ, pairs, sig, fit, EVENT_HEROES, STARTERS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.DCDraft = api;
 })(typeof window !== 'undefined' ? window : globalThis);

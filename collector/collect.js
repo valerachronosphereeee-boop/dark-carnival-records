@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const DC = require('../site/core.js');
+const DRAFT = require('../site/draft.js');
 
 const ROOT = path.join(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
@@ -25,6 +26,12 @@ const LB_TOP = 1000;          // сколько игроков в таблице
 const DIFF_OUT = path.join(ROOT, 'site', 'data', 'diff.json');   // известная сложность матчей — для кабинета
 const DETAIL_DIR = path.join(ROOT, 'site', 'data', 'm');   // подробности матча (покупки, прокачка, примочки) — отдельным файлом на матч
 const DETAIL_KEYS = ['pl', 'ab', 'bp', 'af', 'rl'];
+// Бейби Рошан: «Король кукол» и новые герои вышли 9 декабря в 21:29 UTC (первый матч с Bex & Bogg — 9131154282)
+const UPDATE_TS = 1796853600, UPDATE_MATCH = 9131150000;
+const TEAM_OUT = path.join(ROOT, 'site', 'data', 'team.json');       // какие игроки отслеживаются и что про них известно
+const MODEL_OUT = path.join(ROOT, 'site', 'data', 'draft_model.json'); // сила героев и связок для драфта
+const TEAM_MAX = 40;              // сколько игроков проверяем одновременно
+const MODEL_EVERY = 6 * 3600_000; // как часто обновлять модель драфта
 const LB_OD_PER_RUN = 150;     // сколько игроков за запуск пересчитывать по полной истории на OpenDota
 const LB_REFRESH_S = 12 * 3600; // игроков из топа перепроверяем не реже, чем раз в 12 часов
 const OD_PROJ = ['hero_id', 'duration', 'radiant_win', 'player_slot', 'start_time', 'deaths', 'gold_per_min', 'xp_per_min', 'last_hits', 'hero_healing', 'level'];
@@ -740,6 +747,106 @@ async function itemsPass(cfg, store, deadline) {
   return got;
 }
 
+/**
+ * Игроки, которых просили проверить на сайте (вкладка «Бейби Рошан» → заявка на GitHub с заголовком «Команда: …»).
+ * Берём открытые заявки за последние 30 дней.
+ */
+async function teamPlayers() {
+  const repo = process.env.GITHUB_REPOSITORY || 'valerachronosphereeee-boop/dark-carnival-records';
+  const tok = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const r = await fetch(`https://api.github.com/repos/${repo}/issues?state=open&per_page=60&sort=created&direction=desc`, {
+    headers: { 'User-Agent': 'dark-carnival-records/1.0', Accept: 'application/vnd.github+json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!r.ok) throw new Error('GitHub ответил ' + r.status);
+  const accs = new Set();
+  for (const it of await r.json()) {
+    if (it.pull_request || !/^\s*команда/i.test(it.title || '') || Date.parse(it.created_at) < Date.now() - 30 * 86400_000) continue;
+    for (const t of String(it.title + ' ' + (it.body || '')).match(/\d{5,17}/g) || []) {
+      let n = BigInt(t);
+      if (n > 76561197960265728n) n -= 76561197960265728n;
+      if (n > 0n && n < 4294967295n) accs.add(Number(n));
+    }
+    if (accs.size >= TEAM_MAX) break;
+  }
+  return [...accs].slice(0, TEAM_MAX);
+}
+
+/** Сложность побед отслеживаемых игроков: нужна, чтобы знать, на каких героях пройден «Король кукол». */
+async function teamPass(cfg, store, deadline) {
+  const T = (store.state.team = store.state.team || { at: 0, players: [], seen: {}, q: {} });
+  if (Date.now() - T.at > 20 * 60_000) {
+    try { T.players = await teamPlayers(); T.at = Date.now(); } catch (e) { log('команды: заявки не прочитались —', e.message); }
+  }
+  const dfm = store.lb.dfm;
+  let calls = 0;
+  // 1) свежие забеги игроков (раз в 2 часа на игрока)
+  const days = Math.ceil((Date.now() / 1000 - UPDATE_TS) / 86400) + 1;
+  for (const a of T.players) {
+    if (Date.now() > deadline - 120_000 || calls >= 45) break;
+    if (Date.now() - (T.seen[a] || 0) < 2 * 3600_000) continue;
+    calls++;
+    const list = await getJSON(`${OPENDOTA}/players/${a}/matches?significant=0&game_mode=${DC.EVENT_GAME_MODE}&date=${days}&project=start_time&project=radiant_win&project=player_slot&project=duration&project=hero_id&project=level`, null, 2).catch(() => null);
+    if (!Array.isArray(list)) continue;
+    T.seen[a] = Date.now();
+    for (const x of list) {
+      const r = DC.odRun(x);
+      if (!r.completed || r.t < UPDATE_TS || dfm[r.id]) continue;
+      const e = T.q[r.id] || (T.q[r.id] = { a: [], t: r.t });
+      if (!e.a.includes(a)) e.a.push(a);
+    }
+  }
+  // 2) адрес записи (через разбор OpenDota) и сложность из самой записи
+  const P = (store.state.parse = store.state.parse || { pending: {}, hour: 0, count: 0 });
+  let got = 0, asked = 0;
+  for (const [idStr, e] of Object.entries(T.q).sort((x, y) => y[1].t - x[1].t)) {
+    if (Date.now() > deadline - 60_000 || calls >= 90) break;
+    const id = Number(idStr);
+    if (dfm[id] || Date.now() / 1000 - e.t > 14 * 86400) { delete T.q[idStr]; continue; }   // уже знаем или запись удалена Valve
+    if (!e.rs) {
+      if (e.req && Date.now() - e.req < 3 * 60_000) continue;
+      calls++;
+      const raw = await getJSON(`${OPENDOTA}/matches/${id}`, null, 2).catch(() => null);
+      const o = {};
+      if (raw && DC.setReplay(o, raw)) e.rs = o.rs;
+      else if (!e.req || Date.now() - e.req > 40 * 60_000) {
+        if ((e.n = (e.n || 0) + 1) > 4) { delete T.q[idStr]; continue; }
+        await fetch(`${OPENDOTA}/request/${id}`, { method: 'POST', signal: AbortSignal.timeout(30_000) }).catch(() => {});
+        e.req = Date.now(); P.count++; asked++;
+        continue;
+      } else continue;
+    }
+    const r = await readDifficulty({ id, rs: e.rs });
+    if (r.v) { dfm[id] = [r.v, e.t, Math.floor(Date.now() / 1000), ...e.a]; delete T.q[idStr]; got++; }
+    else if (r.gone || (e.f = (e.f || 0) + 1) >= 3) delete T.q[idStr];
+  }
+  const pending = {};
+  for (const e of Object.values(T.q)) for (const a of e.a) pending[a] = (pending[a] || 0) + 1;
+  writeJSON(TEAM_OUT, { at: Math.floor(Date.now() / 1000), players: T.players, seen: Object.fromEntries(T.players.map((a) => [a, Math.floor((T.seen[a] || 0) / 1000)])), pending });
+  if (got || asked) log(`команды: сложность +${got}, запрошен разбор ${asked}, в очереди ${Object.keys(T.q).length} (игроков ${T.players.length})`);
+  return got;
+}
+
+/** Модель для драфта: все составы с выхода обновления (за последние ~3 дня) → сила героев и связок. */
+async function modelPass(store) {
+  const s = store.state;
+  if (Date.now() - (s.modelAt || 0) < MODEL_EVERY) return 0;
+  s.modelAt = Date.now();   // даже при неудаче не повторяем в каждом круге
+  const ex = (q) => getJSON(`${OPENDOTA}/explorer?sql=${encodeURIComponent(q)}`, null, 2);
+  const top = await ex(`select max(match_id) m from public_matches where match_id > ${UPDATE_MATCH} and game_mode = ${DC.EVENT_GAME_MODE}`);
+  const maxId = Number(top && top.rows && top.rows[0] && top.rows[0].m) || 0;
+  if (!maxId) { log('модель драфта: OpenDota не ответила'); return 0; }
+  const from = Math.max(UPDATE_MATCH, maxId - 7_000_000);   // ~3 дня матчей Dota
+  const j = await ex(`select t, count(*) n, sum(case when radiant_win then 1 else 0 end) w, avg(case when radiant_win then duration end)::int d from (select (select array_agg(x order by x) from unnest(radiant_team) x) t, radiant_win, duration from public_matches where match_id > ${from} and game_mode = ${DC.EVENT_GAME_MODE} and array_length(radiant_team, 1) = 4 and duration >= 300 and not (0 = any(radiant_team))) y group by t`);
+  const rows = ((j && j.rows) || []).map((r) => ({ t: r.t.map(Number), n: Number(r.n), w: Number(r.w), d: Number(r.d) || 0 }));
+  if (rows.length < 2000) { log('модель драфта: мало данных —', rows.length, 'составов'); return 0; }
+  const m = DRAFT.fit(rows);
+  if (Object.keys(m.h).length < 20) return 0;
+  writeJSON(MODEL_OUT, { ...m, at: Math.floor(Date.now() / 1000), from });
+  log(`модель драфта обновлена: ${m.runs.toLocaleString('ru-RU')} забегов, ${Object.keys(m.h).length} героев`);
+  return 1;
+}
+
 async function difficultyPass(cfg, store, deadline) {
   if (!fs.existsSync(DIFF_TOOL)) return 0;
   const s = store.state;
@@ -837,8 +944,10 @@ async function runOnce(cfg, store, minutes) {
   // OpenDota (счётчики, список кандидатов, разбор записей) работает параллельно и не задерживает Steam
   const side = (async () => {
     try { a += await opendotaPass(cfg, store); } catch (e) { log('OpenDota: ошибка —', e.message); }
+    try { await modelPass(store); } catch (e) { log('модель драфта: ошибка —', e.message); }
     // разбор записей и сложность — несколько кругов за запуск: запросили → через пару минут забрали → прочитали сложность
     while (Date.now() < deadline - 90_000) {
+      try { await teamPass(cfg, store, deadline); } catch (e) { log('команды: ошибка —', e.message); }
       try { await parsePass(cfg, store); } catch (e) { log('записи матчей: ошибка —', e.message); }
       try { await difficultyPass(cfg, store, deadline); } catch (e) { log('сложность: ошибка —', e.message); }
       try { await itemsPass(cfg, store, deadline); } catch (e) { log('примочки: ошибка —', e.message); }

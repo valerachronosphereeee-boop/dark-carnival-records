@@ -491,3 +491,80 @@ table.draft { border-collapse: collapse; font-size: 13px; }
   .rp-cols { grid-template-columns: 1fr; }
   .rosh-cnt { margin-left: 0; width: 100%; }
 }
+
+/* ---------- Бейби Рошан: комната, вкладки, замена героя, разбор игры ---------- */
+.room-bar { display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin: 18px 0 0; padding: 14px 16px; border: 1px dashed var(--steel-600); border-radius: var(--r-md); background: var(--steel-850); }
+.room-bar.on { border-style: solid; border-color: var(--patina); }
+.room-bar p { margin: 4px 0 0; color: var(--ash); max-width: 70ch; }
+.room-act { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.room-stat { font-size: 13px; margin-left: 8px; }
+.room-stat::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--ash); vertical-align: 1px; }
+.room-stat.on { color: #9fd6c6; } .room-stat.on::before { background: var(--patina); }
+.room-stat.off { color: #d8a070; } .room-stat.off::before { background: #d8a070; }
+.room-me { color: var(--ash); font-size: 14px; }
+.room-me select { margin-left: 6px; background: var(--steel-900); color: var(--text); border: 1px solid var(--steel-600); border-radius: var(--r-sm); padding: 6px 8px; }
+.seg { display: inline-flex; border: 1px solid var(--steel-600); border-radius: var(--r-sm); overflow: hidden; }
+.seg button { background: none; border: 0; color: var(--ash); padding: 7px 14px; cursor: pointer; font: inherit; }
+.seg button.on { background: var(--steel-700); color: var(--brass-hi); }
+.btn.sm { padding: 5px 10px; font-size: 13px; }
+.shot { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.shot-res { margin: 8px 0 0; color: var(--ash); font-size: 14px; }
+.shot-res:empty { display: none; }
+.rosh-player.paste { border-color: var(--brass-lo); }
+.rh.lock img { filter: grayscale(1) brightness(.4); }
+.rh .lk { position: absolute; right: 3px; bottom: 3px; width: 10px; height: 8px; border-radius: 2px; background: var(--brass); box-shadow: 0 -4px 0 -2px var(--brass); }
+.rh-dot.man { border-color: var(--brass-hi); border-radius: 50%; }
+.draft tr.me th, .draft tr.me td { background: rgba(201, 165, 86, .08); }
+.draft td.bad .dc img { outline: 2px solid #d8707e; }
+.draft td.bad .dc span { color: #e79aa4; }
+.dg-open { display: block; width: 100%; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 0; }
+.dg-open:hover .dg-n { color: var(--brass-hi); text-decoration: underline; }
+.dg-open > span { display: block; }
+.dg-f { font-size: 11px; color: var(--brass); margin-top: 2px; }
+button.dc { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+button.dc:focus-visible, .dg-open:focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 2px; }
+.rmodal { position: fixed; inset: 0; z-index: 50; background: rgba(8, 10, 13, .72); display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; overflow-y: auto; }
+.rmodal[hidden] { display: none; }
+.rmodal-card { background: var(--steel-800); border: 1px solid var(--steel-600); border-radius: var(--r-md); padding: 18px 20px; width: min(640px, 100%); }
+.rmodal-card.wide { width: min(1180px, 100%); }
+.rmodal-h { display: flex; gap: 12px; align-items: baseline; margin-bottom: 8px; }
+.rmodal-h b { font: 400 26px/1.15 var(--display); }
+.rmodal-h .x { margin-left: auto; background: none; border: 0; color: var(--ash); font-size: 26px; line-height: 1; cursor: pointer; }
+.rmodal-h .x:hover { color: var(--text); }
+.pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin-top: 10px; }
+.pick-o { display: flex; gap: 8px; align-items: center; padding: 6px; background: var(--steel-850); border: 1px solid var(--steel-600); border-radius: var(--r-sm); color: var(--text); cursor: pointer; text-align: left; font: inherit; }
+.pick-o:hover:not([disabled]) { border-color: var(--brass-lo); }
+.pick-o[disabled] { opacity: .4; cursor: not-allowed; }
+.pick-o img { width: 54px; height: 30px; border-radius: 2px; flex: none; }
+.pick-o small { display: block; color: var(--ash); font-size: 11px; }
+.g-pairs { margin: 0 0 6px; }
+.g-pairs b.up { color: #9fd6c6; } .g-pairs b.down { color: #d8707e; }
+.g-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; margin-top: 14px; }
+.g-card { background: var(--steel-850); border: 1px solid var(--steel-600); border-radius: var(--r-md); padding: 12px; min-width: 0; }
+.g-card h4 { margin: 14px 0 6px; font: 600 13px/1.2 var(--ui); color: var(--brass); }
+.g-head { display: flex; gap: 10px; align-items: center; }
+.g-head img { width: 72px; height: 40px; border-radius: 3px; }
+.g-head b { display: block; font-size: 17px; }
+.g-head span { color: var(--ash); font-size: 13px; }
+.g-src { color: var(--ash); font-size: 13px; margin: 8px 0 0; }
+.rchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.rchip { display: inline-flex; gap: 6px; align-items: center; padding: 3px 8px 3px 3px; border: 1px solid var(--steel-600); border-radius: var(--r-sm); background: var(--steel-800); font-size: 13px; max-width: 100%; }
+.rchip img { width: 26px; height: 26px; border-radius: 3px; flex: none; }
+.rchip b { font-weight: 500; }
+.rchip small { color: var(--ash); font-size: 11px; display: block; }
+.g-best .rchip { border-color: var(--brass-lo); padding: 5px 10px 5px 5px; }
+.g-best .rchip img { width: 36px; height: 36px; }
+.g-best .rchip b { color: var(--brass-hi); font-size: 15px; }
+.g-best { margin-bottom: 8px; }
+.g-with { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 6px 0; }
+.g-with > span { color: var(--ash); font-size: 12px; margin-right: 4px; }
+.g-alt { padding: 8px 0; border-top: 1px solid #262e38; }
+.g-afx { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--ash); }
+.g-items { display: flex; flex-wrap: wrap; gap: 6px; }
+.g-pool { margin-top: 12px; }
+.g-pool summary { cursor: pointer; color: var(--ash); font-size: 13px; }
+.g-pool .rchips { margin-top: 8px; }
+.rosh-track summary { cursor: pointer; }
+@media (max-width: 700px) { .rmodal { padding: 12px 6px; } .rmodal-card { padding: 12px; } }
+.g-with .slot, .g-items .slot { width: 46px; height: 34px; }
+.g-items .buy { width: 46px; }

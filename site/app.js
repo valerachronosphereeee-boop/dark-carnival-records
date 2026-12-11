@@ -140,12 +140,71 @@
   // Курьер дают за «Короля кукол» (5-я сложность) или выше на каждом герое режима. Сложности появились 9 декабря.
   const ROSH_FROM = 1796853600;   // 2026-12-09 21:20 UTC — вышли «Король кукол» и новые герои
   const ROSH_REPO = 'valerachronosphereeee-boop/dark-carnival-records';
-  let ROSH_MODEL = null, ROSH_TEAM = null;
+  const NTFY = 'https://ntfy.sh/';   // общая комната: бесплатная рассылка сообщений без регистрации
+  let ROSH_MODEL = null, ROSH_TEAM = null, ROSH_BUILDS = null, ROSH_SOUV = null, ROSH_ICONS = null;
+  const ROSH = { view: 0, es: null, esRoom: null, online: false, me: Math.random().toString(36).slice(2, 10), pushT: 0, ctx: null };
   const plural = (n, one, few, many) => { const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 10 || b >= 20) ? few : many; };
-  const roshOvGet = () => { try { return JSON.parse(localStorage.getItem('dc_rosh_ov') || '{}'); } catch { return {}; } };
-  const roshOvSet = (v) => { try { localStorage.setItem('dc_rosh_ov', JSON.stringify(v)); } catch { /* нет места */ } };
-  const roshPlanGet = (k) => { try { return JSON.parse(localStorage.getItem('dc_rosh_plan_' + k) || 'null'); } catch { return null; } };
-  const roshPlanSet = (k, v) => { try { localStorage.setItem('dc_rosh_plan_' + k, JSON.stringify(v)); } catch { /* нет места */ } };
+  const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* нет места */ } };
+
+  /** Состояние драфта: игроки, отметки «пройден», закрытые герои, сам драфт. В комнате — общее для всех. */
+  const roshEmpty = () => ({ v: 2, ids: [0, 0, 0, 0], ov: {}, lk: {}, sc: {}, u: 0, plan: null, at: 0, by: '' });
+  function roshLocal() {
+    let S = lsGet('dc_rosh_local', null);
+    if (!S) {   // перенос отметок из первой версии вкладки
+      S = roshEmpty();
+      const old = lsGet('dc_rosh_ov', null);
+      if (old) S.ov = old;
+    }
+    return Object.assign(roshEmpty(), S);
+  }
+  /** Компактная запись для пересылки (сообщение комнаты — до 4 КБ). */
+  function roshEncode(S) {
+    const o = {};
+    for (const [a, m] of Object.entries(S.ov || {})) { const d = [], n = []; for (const [h, v] of Object.entries(m)) (v === 1 ? d : n).push(+h); if (d.length || n.length) o[a] = [d, n]; }
+    const p = S.plan ? { sig: S.plan.sig, at: S.plan.at, g: S.plan.games.map((g) => [g.s.map((x) => x[0]), g.s.reduce((m, x, i) => m | (x[1] ? 1 << i : 0), 0), g.done ? 1 : 0, g.first ? 1 : 0]) } : null;
+    return JSON.stringify({ v: 2, i: S.ids, o, l: S.lk, c: S.sc, u: S.u, p, at: S.at, by: S.by });
+  }
+  function roshDecode(t) {
+    try {
+      const j = JSON.parse(t);
+      if (!j || j.v !== 2) return null;
+      const ov = {};
+      for (const [a, [d, n]] of Object.entries(j.o || {})) { ov[a] = {}; for (const h of d) ov[a][h] = 1; for (const h of n) ov[a][h] = 0; }
+      const plan = j.p ? { sig: j.p.sig, at: j.p.at, games: j.p.g.map(([hs, mask, done, first]) => ({ s: hs.map((h, i) => [h, mask & (1 << i) ? 1 : 0]), done, first })) } : null;
+      return Object.assign(roshEmpty(), { ids: (j.i || []).concat([0, 0, 0, 0]).slice(0, 4), ov, lk: j.l || {}, sc: j.c || {}, u: j.u || 0, plan, at: j.at || 0, by: j.by || '' });
+    } catch { return null; }
+  }
+  const roomTopic = (id) => 'dcrosh_' + id;
+  async function roomFetch(id) {
+    const t = await fetch(`${NTFY}${roomTopic(id)}/json?poll=1&since=all`, { cache: 'no-store' }).then((r) => (r.ok ? r.text() : ''));
+    let best = null;
+    for (const line of t.split('\n')) {
+      if (!line.trim()) continue;
+      try { const e = JSON.parse(line); if (e.event !== 'message') continue; const s = roshDecode(e.message); if (s && (!best || s.at > best.at)) best = s; } catch { /* пропуск */ }
+    }
+    return best;
+  }
+  function roomListen(id, onState) {
+    if (ROSH.es && ROSH.esRoom === id) return;
+    if (ROSH.es) ROSH.es.close();
+    ROSH.esRoom = id;
+    const es = (ROSH.es = new EventSource(`${NTFY}${roomTopic(id)}/sse`));
+    const status = (on) => { ROSH.online = on; const el = $('#roomstat'); if (el) { el.className = 'room-stat ' + (on ? 'on' : 'off'); el.textContent = on ? 'на связи' : 'переподключаюсь…'; } };
+    es.onopen = () => status(true);
+    es.onerror = () => status(false);
+    es.onmessage = (ev) => {
+      if (!location.hash.includes('room=' + id)) { es.close(); ROSH.es = null; ROSH.esRoom = null; return; }
+      try { const e = JSON.parse(ev.data); if (e.event === 'message') { const s = roshDecode(e.message); if (s) onState(s); } } catch { /* пропуск */ }
+    };
+  }
+  function roomPush(id, S) {
+    clearTimeout(ROSH.pushT);
+    ROSH.pushT = setTimeout(() => {
+      const body = roshEncode(S);
+      fetch(NTFY + roomTopic(id), { method: 'POST', body }).catch(() => { const el = $('#roomstat'); if (el) { el.className = 'room-stat off'; el.textContent = 'изменение не отправилось — проверьте связь'; } });
+    }, 350);
+  }
 
   /** Статус героев игрока: ok — «Король кукол» пройден, maybe — победа есть, сложность ещё не проверена, todo — нет. */
   function roshStatus(P, heroes, ov, unknownAsDone) {
@@ -167,106 +226,178 @@
   }
 
   async function viewRoshan(main, q) {
+    const view = ++ROSH.view;
     main.innerHTML = `<div class="wrap page"><p class="muted">Загружаю драфт…</p></div>`;
     if (!ROSH_MODEL) ROSH_MODEL = await getJSON('data/draft_model.json').catch(() => null);
     ROSH_TEAM = await getJSON('data/team.json').catch(() => ROSH_TEAM || { players: [], seen: {}, pending: {} });
     if (!ROSH_MODEL || !window.DCDraft) { main.innerHTML = `<div class="wrap page"><div class="empty"><b>Драфт пока недоступен</b>Модель силы героев ещё не собрана. Загляните через полчаса.</div></div>`; return; }
     const M = DCDraft.prepare(ROSH_MODEL);
-    const heroes = M.heroes;
-    const ids = String(q.get('p') || '').split(',').map((x) => Number(x) || 0).concat([0, 0, 0, 0]).slice(0, 4);
-    const unknownAsDone = q.get('u') === '1';
-    const teamKey = ids.join('-');
-
-    // форма команды рисуется сразу, игроки догружаются
-    const form = `<form id="roshform" class="rosh-form">
-        ${ids.map((a, i) => `<label><span>Позиция ${i + 1}</span><input class="inp" name="p${i}" autocomplete="off" value="${a || ''}" placeholder="Friend ID или ссылка на профиль"></label>`).join('')}
-        <button class="btn" type="submit">Собрать команду</button>
-      </form>`;
-    main.innerHTML = `<div class="wrap page rosh">
-      <h1 class="rosh-h1">Бейби Рошан</h1>
-      <p class="lead">Курьер Cosmic Chaos Baby Roshan выдают, когда пройдёшь «Короля кукол» (5-я сложность) или сложнее на каждом из ${heroes.length} ${plural(heroes.length, 'героя', 'героев', 'героев')} режима. Значит, команде из четырёх нужна ${heroes.length} ${plural(heroes.length, 'игра', 'игры', 'игр')}: у каждого игрока свои ${heroes.length} ${plural(heroes.length, 'герой', 'героя', 'героев')} без повторов, а в одной игре все четверо разные.</p>
-      ${form}
-      <p class="muted rosh-note">Вставьте Friend ID (число под аватаркой в профиле Dota 2), SteamID64 или ссылку на профиль Steam, OpenDota или Dotabuff. Пустая позиция — игрок, которому нужны все герои.</p>
-      <div id="roshbody"><p class="muted">Собираю забеги игроков…</p></div>
-    </div>`;
-    $('#roshform').onsubmit = (e) => {
-      e.preventDefault();
-      const f = e.target, out = [], bad = [];
-      for (let i = 0; i < 4; i++) {
-        const v = f['p' + i].value.trim();
-        if (!v) { out.push(0); continue; }
-        const a = parseAccount(v);
-        if (typeof a === 'number' && a > 0) out.push(a); else { out.push(0); bad.push(i + 1); }
-      }
-      if (bad.length) { $('#roshbody').innerHTML = `<div class="empty"><b>Не получилось распознать профиль</b>Позиция ${bad.join(', ')}: нужна ссылка с цифрами или Friend ID. Короткая ссылка Steam вида …/id/ник не подойдёт.</div>`; return; }
-      go('#/roshan?p=' + out.join(',') + (unknownAsDone ? '&u=1' : ''));
+    const room = (q.get('room') || '').replace(/[^a-z0-9]/gi, '').slice(0, 24) || null;
+    if (!room && ROSH.es) { ROSH.es.close(); ROSH.es = null; ROSH.esRoom = null; }
+    const key = room ? 'dc_rosh_room_' + room : 'dc_rosh_local';
+    let S = room ? Object.assign(roshEmpty(), lsGet(key, {})) : roshLocal();
+    if (!room && q.get('p')) {
+      const ids = String(q.get('p')).split(',').map((x) => Number(x) || 0).concat([0, 0, 0, 0]).slice(0, 4);
+      if (ids.join() !== S.ids.join()) { S.ids = ids; S.plan = null; }
+    }
+    if (!room && q.get('u') != null) S.u = q.get('u') === '1' ? 1 : 0;
+    const ctx = (ROSH.ctx = { view, M, room, key, S, players: [], tab: (ROSH.ctx && ROSH.ctx.tab) || 'done', pasteTo: -1, meIdx: room ? lsGet('dc_rosh_me_' + room, -1) : -1, loadedIds: '' });
+    const save = () => lsSet(key, ctx.S);
+    ctx.commit = (opts) => {
+      ctx.S.at = Date.now(); ctx.S.by = ROSH.me;
+      save();
+      if (room) roomPush(room, ctx.S);
+      if (!opts || !opts.quiet) roshPaint(ctx);
     };
+    ctx.adopt = async (s) => {   // пришло состояние из комнаты
+      if (view !== ROSH.view || !s || s.at <= ctx.S.at) return;
+      const idsChanged = s.ids.join() !== ctx.S.ids.join();
+      ctx.S = s; save();
+      if (idsChanged) await roshLoadPlayers(ctx);
+      roshPaint(ctx);
+    };
+    roshShell(main, ctx);
+    if (room) {
+      roomListen(room, (s) => { const c = ROSH.ctx; if (c && c.room === room) c.adopt(s); });
+      // сначала забираем общее состояние, чтобы не затереть его пустым драфтом
+      $('#roshbody').innerHTML = '<p class="muted">Подключаюсь к комнате…</p>';
+      let remote = null, failed = false;
+      try { remote = await Promise.race([roomFetch(room), new Promise((r) => setTimeout(() => r(undefined), 7000))]); } catch { failed = true; }
+      if (view !== ROSH.view) return;
+      if (remote === undefined) failed = true;
+      if (remote && remote.at > ctx.S.at) { ctx.S = remote; save(); }
+      else if (!remote && !failed && ctx.S.at) roomPush(room, ctx.S);   // в комнате пусто (сообщения хранятся 12 часов) — восстанавливаем из своей копии
+      ctx.roomFailed = failed;
+    }
+    await roshLoadPlayers(ctx);
+    if (view !== ROSH.view) return;
+    if (!ctx.S.plan && !(room && ctx.roomFailed)) { roshRebuild(ctx); ctx.commit({ quiet: true }); }
+    else if (!ctx.S.plan) roshRebuild(ctx);
+    else save();
+    roshPaint(ctx);
+  }
 
-    // игроки
-    const players = await Promise.all(ids.map(async (a) => {
+  async function roshLoadPlayers(ctx) {
+    const ids = ctx.S.ids;
+    ctx.loadedIds = ids.join();
+    const body = $('#roshbody');
+    if (body && ids.some(Boolean)) body.innerHTML = '<p class="muted">Собираю забеги игроков…</p>';
+    ctx.players = await Promise.all(ids.map(async (a) => {
       if (!a) return { a: 0 };
       try { return { a, P: await loadPlayer(a) }; } catch (e) { return { a, err: e }; }
     }));
-    const ov = roshOvGet();
-    for (const p of players) {
-      p.name = p.a ? (p.P && p.P.prof && p.P.prof.personaname) || DATA.names[p.a] || 'Игрок ' + p.a : '';
-      p.st = roshStatus(p.P, heroes, (p.a && ov[p.a]) || {}, unknownAsDone);
+    for (const p of ctx.players) p.name = p.a ? (p.P && p.P.prof && p.P.prof.personaname) || DATA.names[p.a] || 'Игрок ' + p.a : '';
+  }
+  /** Что осталось пройти каждому игроку (с учётом ручных отметок и скриншотов). */
+  function roshNeeds(ctx) {
+    const heroes = ctx.M.heroes, S = ctx.S;
+    for (const p of ctx.players) {
+      p.st = roshStatus(p.P, heroes, (p.a && S.ov[p.a]) || {}, !!S.u);
       p.need = p.a ? heroes.filter((h) => !p.st[h].done) : null;
     }
-    const needSig = JSON.stringify(players.map((p) => p.need));
-    let plan = roshPlanGet(teamKey);
-    const stale = plan && plan.sig !== needSig;
-    if (!plan || q.get('rebuild') === '1') {
-      const r = DCDraft.build(M, players.map((p) => p.need));
-      plan = { sig: needSig, at: Date.now(), games: r.games.map((g) => ({ s: g.slots.map((x) => [x.h, x.free ? 1 : 0]), z: g.z, dz: g.dz, st: g.strong, done: 0 })) };
-      roshPlanSet(teamKey, plan);
-      if (q.get('rebuild') === '1') { history.replaceState(null, '', '#/roshan?p=' + ids.join(',') + (unknownAsDone ? '&u=1' : '')); }
-    }
-    renderRoshBody(M, players, plan, { teamKey, ids, unknownAsDone, stale });
+    // в подпись входят и закрытые герои: поменялись — драфт пора перестроить
+    return JSON.stringify([ctx.players.map((p) => p.need), S.ids.map((a) => ((a && S.lk[a]) || []).slice().sort((x, y) => x - y))]);
+  }
+  function roshRebuild(ctx) {
+    const sig = roshNeeds(ctx);
+    const r = DCDraft.build(ctx.M, ctx.players.map((p) => p.need), { locked: ctx.S.ids.map((a) => (a && ctx.S.lk[a]) || []) });
+    ctx.S.plan = { sig, at: Date.now(), games: r.games.map((g) => ({ s: g.slots.map((x) => [x.h, x.free ? 1 : 0]), done: 0, first: g.first ? 1 : 0 })) };
   }
 
-  function renderRoshBody(M, players, plan, ctx) {
+  function roshShell(main, ctx) {
+    main.innerHTML = `<div class="wrap page rosh">
+      <h1 class="rosh-h1">Бейби Рошан</h1>
+      <p class="lead">Курьер Cosmic Chaos Baby Roshan выдают, когда пройдёшь «Короля кукол» (5-я сложность) или сложнее на каждом из ${ctx.M.n} ${plural(ctx.M.n, 'героя', 'героев', 'героев')} режима. Команде из четырёх нужна ${ctx.M.n} ${plural(ctx.M.n, 'игра', 'игры', 'игр')}: у каждого свои ${ctx.M.n} ${plural(ctx.M.n, 'герой', 'героя', 'героев')} без повторов, а в одной игре все четверо разные.</p>
+      <div id="roshtop"></div>
+      <div id="roshbody"></div>
+      <div id="roshmodal" class="rmodal" hidden></div>
+    </div>`;
+  }
+
+  function roshPaint(ctx) {
+    if (ctx.view !== ROSH.view || !$('#roshbody')) return;
+    const { M, S } = ctx;
     const heroes = M.heroes;
+    const needSig = roshNeeds(ctx);
     const strongCut = Math.ceil(M.n / 2);
-    const isStrong = (h) => M.rank[M.idx.get(h)] < strongCut;
+    const isStrong = (h) => M.idx.has(h) && M.rank[M.idx.get(h)] < strongCut;
     const T = ROSH_TEAM || { players: [], seen: {}, pending: {} };
     const tracked = new Set((T.players || []).map(Number));
+    const players = ctx.players;
     const named = players.filter((p) => p.a);
     const icon = (h) => (H[h] ? `<img loading="lazy" src="${CDN}${H[h].img}" alt="" onerror="__noimg(this)">` : '<div class="noimg">?</div>');
-    const pLabel = (p, i) => (p.a ? `<a href="#/p/${p.a}">${esc(p.name)}</a>` : `<span class="muted">не указан</span>`);
+    const pLabel = (p) => (p.a ? `<a href="#/p/${p.a}">${esc(p.name)}</a>` : `<span class="muted">не указан</span>`);
+    const lk = (a) => new Set(((a && S.lk[a]) || []).map(Number));
+
+    // ---- форма и комната ----
+    const form = `<form id="roshform" class="rosh-form">
+        ${S.ids.map((a, i) => `<label><span>Позиция ${i + 1}</span><input class="inp" name="p${i}" autocomplete="off" value="${a || ''}" placeholder="Friend ID или ссылка на профиль"></label>`).join('')}
+        <button class="btn" type="submit">Собрать команду</button>
+      </form>
+      <p class="muted rosh-note">Friend ID — число под аватаркой в профиле Dota 2. Подойдёт и SteamID64 или ссылка на профиль Steam, OpenDota или Dotabuff. Пустая позиция — игрок, которому нужны все герои.</p>`;
+    const roomBar = ctx.room
+      ? `<div class="room-bar on"><div><b>Общая комната</b> <span id="roomstat" class="room-stat ${ROSH.online ? 'on' : 'off'}">${ROSH.online ? 'на связи' : 'подключаюсь…'}</span>
+          <p>Все, у кого есть ссылка, видят и меняют этот драфт вместе с вами — изменения приходят сразу.</p></div>
+          <div class="room-act"><button class="btn" type="button" id="roomcopy">Скопировать ссылку</button>
+          <label class="room-me">Я играю на <select id="roomme"><option value="-1">—</option>${[0, 1, 2, 3].map((i) => `<option value="${i}" ${ctx.meIdx === i ? 'selected' : ''}>позиции ${i + 1}${players[i] && players[i].a ? ' · ' + esc(players[i].name) : ''}</option>`).join('')}</select></label></div></div>`
+      : `<div class="room-bar"><div><b>Играете вчетвером?</b><p>Откройте общую комнату и киньте ссылку друзьям: каждый увидит драфт, сможет отметить пройденных героев и поменять себе персонажа — у всех всё обновится сразу.</p></div>
+          <div class="room-act"><button class="btn" type="button" id="roomnew">Открыть общую комнату</button></div></div>`;
+    $('#roshtop').innerHTML = form + roomBar;
 
     // ---- прогресс игроков ----
     const stTxt = { ok: '«Король кукол» пройден', maybe: 'Есть победа, сложность ещё не проверена', todo: 'Не пройден' };
-    const prog = named.length ? `<section class="rosh-sec"><h2>Прогресс игроков</h2>
-      <p class="muted">Нажмите на героя, чтобы поправить вручную: пройден → не пройден → как определил сайт.</p>
-      <label class="rosh-chk"><input type="checkbox" id="roshunk" ${ctx.unknownAsDone ? 'checked' : ''}> Считать пройденными победы с непроверенной сложностью</label>
+    const byName = heroes.slice().sort((x, y) => heroName(x).localeCompare(heroName(y)));
+    const tab = ctx.tab;
+    const prog = named.length ? `<section class="rosh-sec"><div class="rosh-dh"><h2>Игроки</h2>
+        <div class="seg" role="tablist"><button type="button" class="${tab === 'done' ? 'on' : ''}" data-tab="done">Пройденные герои</button><button type="button" class="${tab === 'lock' ? 'on' : ''}" data-tab="lock">Закрытые герои</button></div></div>
+      ${tab === 'done'
+        ? `<p class="muted">Быстрее всего — загрузить скриншот достижения «Одолейте Кольяччи на сложности „Король кукол“ за каждого героя»: сайт сам отметит, кто пройден. Нажатие на героя меняет отметку вручную: пройден → не пройден → как определил сайт.</p>
+           <label class="rosh-chk"><input type="checkbox" id="roshunk" ${S.u ? 'checked' : ''}> Считать пройденными победы с непроверенной сложностью</label>`
+        : `<p class="muted">Отметьте героев, которых у игрока ещё нет: в начале открыто 8, остальные покупаются за 100 шестерёнок. Первую игру драфт соберёт только из открытых героев, а дальше рассчитывает, что после каждой победы откроете следующего. Нажатие на героя открывает или закрывает его.</p>`}
       ${players.map((p, i) => {
         if (!p.a) return '';
         if (p.err) return `<div class="rosh-player"><div class="rosh-ph"><b>Позиция ${i + 1}</b> ${pLabel(p)}</div><p class="me-err">${odErrText(p.err)}</p></div>`;
-        const vals = heroes.map((h) => p.st[h]);
-        const ok = vals.filter((x) => x.done).length, maybe = vals.filter((x) => !x.done && x.auto === 'maybe').length;
-        const tr = tracked.has(p.a) ? `<span class="rosh-tr on" data-tip="Сайт сам проверяет сложность побед этого игрока|${T.seen && T.seen[p.a] ? 'последняя проверка ' + new Date(T.seen[p.a] * 1000).toLocaleString('ru-RU') : 'проверка скоро начнётся'}${T.pending && T.pending[p.a] ? ', в очереди побед: ' + T.pending[p.a] : ''}">проверяется</span>` : `<span class="rosh-tr" data-tip="Сложность побед этого игрока сайт пока не проверяет — отправьте заявку ниже">не проверяется</span>`;
-        const grid = heroes.slice().sort((x, y) => heroName(x).localeCompare(heroName(y))).map((h) => {
-          const s = p.st[h], cls = s.done ? 'ok' : s.auto === 'maybe' ? 'maybe' : 'todo';
-          const how = s.o === 1 ? 'отмечено вручную: пройден' : s.o === 0 ? 'отмечено вручную: не пройден' : stTxt[s.auto];
-          return `<button type="button" class="rh ${cls} ${s.o != null ? 'man' : ''}" data-a="${p.a}" data-h="${h}" data-tip="${esc(heroName(h))}|${esc(how)}">${icon(h)}</button>`;
-        }).join('');
-        return `<div class="rosh-player"><div class="rosh-ph"><b>Позиция ${i + 1}</b> ${pLabel(p)} ${tr}<span class="rosh-cnt">пройдено <b>${ok}</b> из ${heroes.length}${maybe ? `, не проверено ${maybe}` : ''}</span></div><div class="rh-grid">${grid}</div></div>`;
+        const L = lk(p.a);
+        let head, grid;
+        if (tab === 'done') {
+          const vals = heroes.map((h) => p.st[h]);
+          const ok = vals.filter((x) => x.done).length, maybe = vals.filter((x) => !x.done && x.auto === 'maybe').length;
+          const tr = tracked.has(p.a) ? `<span class="rosh-tr on" data-tip="Сайт сам проверяет сложность побед этого игрока|${T.seen && T.seen[p.a] ? 'последняя проверка ' + new Date(T.seen[p.a] * 1000).toLocaleString('ru-RU') : 'проверка скоро начнётся'}${T.pending && T.pending[p.a] ? ', в очереди побед: ' + T.pending[p.a] : ''}">проверяется</span>` : '';
+          const sc = S.sc[p.a] ? `<span class="rosh-tr on" data-tip="Отметки взяты со скриншота|${new Date(S.sc[p.a]).toLocaleString('ru-RU')}">по скриншоту</span>` : '';
+          head = `${tr}${sc}<span class="rosh-cnt">пройдено <b>${ok}</b> из ${heroes.length}${maybe ? `, не проверено ${maybe}` : ''}</span>
+            <span class="shot"><button type="button" class="btn ghost sm" data-shot="${i}">Скриншот прогресса</button><input type="file" accept="image/*" hidden data-shotfile="${i}"></span>`;
+          grid = byName.map((h) => {
+            const s = p.st[h], cls = s.done ? 'ok' : s.auto === 'maybe' ? 'maybe' : 'todo';
+            const how = s.o === 1 ? 'отмечен пройденным' : s.o === 0 ? 'отмечен непройденным' : stTxt[s.auto];
+            return `<button type="button" class="rh ${cls} ${s.o != null ? 'man' : ''}" data-a="${p.a}" data-h="${h}" data-tip="${esc(heroName(h))}|${esc(how)}">${icon(h)}</button>`;
+          }).join('');
+        } else {
+          head = `<span class="rosh-cnt">открыто <b>${heroes.length - L.size}</b> из ${heroes.length}</span>
+            <span class="shot"><button type="button" class="btn ghost sm" data-lkall="${p.a}" data-v="start">Только 8 стартовых</button><button type="button" class="btn ghost sm" data-lkall="${p.a}" data-v="none">Открыты все</button></span>`;
+          grid = byName.map((h) => `<button type="button" class="rh ${L.has(h) ? 'lock' : 'ok'}" data-lk="${p.a}" data-h="${h}" data-tip="${esc(heroName(h))}|${L.has(h) ? 'закрыт — нажмите, если уже открыт' : 'открыт'}">${icon(h)}${L.has(h) ? '<i class="lk"></i>' : ''}</button>`).join('');
+        }
+        return `<div class="rosh-player ${ctx.pasteTo === i ? 'paste' : ''}" data-card="${i}"><div class="rosh-ph"><b>Позиция ${i + 1}</b> ${pLabel(p)} ${head}</div><div class="rh-grid">${grid}</div><p class="shot-res" id="shotres${i}"></p></div>`;
       }).join('')}
-      <div class="rosh-legend"><span><i class="rh-dot ok"></i>пройден</span><span><i class="rh-dot maybe"></i>победа есть, сложность не проверена</span><span><i class="rh-dot todo"></i>не пройден</span></div>
-      ${named.some((p) => !tracked.has(p.a)) ? roshTrackBox(named.map((p) => p.a)) : ''}
+      ${tab === 'done' ? `<div class="rosh-legend"><span><i class="rh-dot ok"></i>пройден</span><span><i class="rh-dot maybe"></i>победа есть, сложность не проверена</span><span><i class="rh-dot todo"></i>не пройден</span><span><i class="rh-dot man"></i>отмечено вручную или скриншотом</span></div>
+      ${named.some((p) => !tracked.has(p.a)) ? roshTrackBox(named.map((p) => p.a)) : ''}` : ''}
     </section>` : '';
 
     // ---- драфт ----
-    const games = plan.games;
+    const plan = S.plan;
+    const games = plan ? plan.games : [];
+    const stale = plan && plan.sig !== needSig;
     const left = games.filter((g) => !g.done).length;
-    const grade = (g) => (g.dz > 0.12 ? ['strong', 'Сильный состав'] : g.dz < -0.12 ? ['hard', 'Тяжёлый состав'] : ['mid', 'Ровный состав']);
+    const gz = (g) => DCDraft.gameZ(M, g.s.map((x) => x[0]));
+    const grade = (z) => { const dz = z - M.avgZ; return dz > 0.12 ? ['strong', 'Сильный состав'] : dz < -0.12 ? ['hard', 'Тяжёлый состав'] : ['mid', 'Ровный состав']; };
+    const conflict = (g) => new Set(g.s.map((x) => x[0])).size !== g.s.length;
+    const lockBad = (g) => g.first && g.s.some(([h], i) => lk(S.ids[i]).has(h));
     const draft = games.length ? `<section class="rosh-sec"><div class="rosh-dh"><h2>Драфт: ${games.length} ${plural(games.length, 'игра', 'игры', 'игр')}${left < games.length ? `, осталось ${left}` : ''}</h2>
         <button class="btn ghost" type="button" id="roshre">Перестроить драфт</button></div>
-      ${ctx.stale ? '<p class="rosh-warn">С момента построения у игроков изменился список пройденных героев — нажмите «Перестроить драфт», чтобы убрать лишние игры.</p>' : ''}
-      <p class="muted">Строка — игрок, столбец — игра. У каждого игрока все герои разные, в каждой игре тоже. В каждой игре минимум два сильных героя (отмечены точкой) прикрывают слабых. Игры идут от самых лёгких составов к самым тяжёлым. «Любой» — герой у игрока уже пройден, сайт советует, кого взять в помощь.</p>
-      <div class="draft-wrap"><table class="draft"><thead><tr><th></th>${games.map((g, k) => { const [c, t] = grade(g); return `<th class="${g.done ? 'done' : ''}"><div class="dg-n">Игра ${k + 1}</div><div class="dg-g ${c}" data-tip="${t}|оценка шанса по всем сложностям: ${Math.round(DCDraft.sig(g.z) * 100)}%">${t.split(' ')[0]}</div></th>`; }).join('')}</tr></thead>
-      <tbody>${[0, 1, 2, 3].map((i) => `<tr><th>${i + 1}. ${players[i].a ? esc(players[i].name) : `<span class="muted">позиция ${i + 1}</span>`}</th>${games.map((g) => { const [h, free] = g.s[i]; return `<td class="${g.done ? 'done' : ''} ${free ? 'free' : ''}"><div class="dc" data-tip="${esc(heroName(h))}|${free ? 'у игрока уже пройден — любой герой, совет: этот' : isStrong(h) ? 'сильный герой' : 'слабее среднего'}">${icon(h)}${isStrong(h) ? '<i class="sd"></i>' : ''}<span>${free ? `любой<small>совет: ${esc(heroName(h))}</small>` : esc(heroName(h))}</span></div></td>`; }).join('')}</tr>`).join('')}</tbody>
+      ${stale ? '<p class="rosh-warn">С момента построения изменился список пройденных или закрытых героев — нажмите «Перестроить драфт», чтобы учесть это.</p>' : ''}
+      ${games.some(lockBad) ? '<p class="rosh-warn">В первой игре есть закрытый герой. Откройте его заранее или перестройте драфт.</p>' : ''}
+      <p class="muted">Строка — игрок, столбец — игра. У каждого все герои разные, в каждой игре тоже, минимум два сильных героя (с точкой) прикрывают слабых. Нажмите на «Игра N» — откроется разбор: какой сувенир брать, что собирать и чем заменить. Нажмите на героя — можно поменять его на другого из своих.</p>
+      <div class="draft-wrap"><table class="draft"><thead><tr><th></th>${games.map((g, k) => { const z = gz(g); const [c, t] = grade(z); return `<th class="${g.done ? 'done' : ''}"><button type="button" class="dg-open" data-game="${k}"><span class="dg-n">Игра ${k + 1}</span>${g.first ? '<span class="dg-f">первая — открытые герои</span>' : ''}<span class="dg-g ${c}" data-tip="${t}|оценка шанса по всем сложностям: ${Math.round(DCDraft.sig(z) * 100)}%">${t.split(' ')[0]}</span></button></th>`; }).join('')}</tr></thead>
+      <tbody>${[0, 1, 2, 3].map((i) => `<tr class="${ctx.meIdx === i ? 'me' : ''}"><th>${i + 1}. ${players[i] && players[i].a ? esc(players[i].name) : `<span class="muted">позиция ${i + 1}</span>`}</th>${games.map((g, k) => { const [h, free] = g.s[i]; const bad = conflict(g) && g.s.filter((x) => x[0] === h).length > 1; const lkb = g.first && lk(S.ids[i]).has(h); return `<td class="${g.done ? 'done' : ''} ${free ? 'free' : ''} ${bad || lkb ? 'bad' : ''}"><button type="button" class="dc" data-pick="${k}:${i}" data-tip="${esc(heroName(h))}|${free ? 'у игрока всё нужное уже пройдено — любой герой, совет: этот' : isStrong(h) ? 'сильный герой' : 'слабее среднего'}${bad ? ' · этот герой уже есть в игре' : ''}${lkb ? ' · закрыт у игрока' : ''}">${icon(h)}${isStrong(h) ? '<i class="sd"></i>' : ''}<span>${free ? `любой<small>совет: ${esc(heroName(h))}</small>` : esc(heroName(h))}</span></button></td>`; }).join('')}</tr>`).join('')}</tbody>
       <tfoot><tr><th>Сыграно</th>${games.map((g, k) => `<td><label class="dg-done"><input type="checkbox" data-g="${k}" ${g.done ? 'checked' : ''}> пройдена</label></td>`).join('')}</tr></tfoot></table></div>
     </section>` : `<section class="rosh-sec"><div class="empty"><b>Все герои пройдены</b>Курьер должен быть у каждого в команде.</div></section>`;
 
@@ -274,48 +405,292 @@
     const ord = heroes.slice().sort((a, b) => M.rank[M.idx.get(a)] - M.rank[M.idx.get(b)]);
     const pw = (h) => M.power[M.idx.get(h)];
     const pmax = Math.max(...ord.map(pw)), pmin = Math.min(...ord.map(pw));
-    const hrow = (h) => { const v = ROSH_MODEL.h[h]; return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a><div class="rp-bar"><i style="width:${Math.round(8 + 92 * (pw(h) - pmin) / (pmax - pmin || 1))}%"></i></div><span class="rp-wr" data-tip="Побед во всех забегах с обновления|${num(v[1])} забегов">${(v[2] / v[1] * 100).toFixed(1)}%</span></div>`; };
+    const hrow = (h) => { const v = ROSH_MODEL.h[h]; return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a><div class="rp-bar"><i style="width:${Math.round(8 + 92 * (pw(h) - pmin) / (pmax - pmin || 1))}%"></i></div><span class="rp-wr" data-tip="Побед во всех забегах|${num(v[1])} забегов">${(v[2] / v[1] * 100).toFixed(1)}%</span></div>`; };
     const pr = DCDraft.pairs(M);
-    const base = M.avgZ;
-    const pd = (v) => { const d = (DCDraft.sig(base + v) - DCDraft.sig(base)) * 100; return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
+    const pd = (v) => { const d = (DCDraft.sig(M.avgZ + v) - DCDraft.sig(M.avgZ)) * 100; return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
     const prow = (x) => `<div class="pp-row">${icon(x[0])}${icon(x[1])}<span>${esc(heroName(x[0]))} + ${esc(heroName(x[1]))}</span><b class="${x[2] > 0 ? 'up' : 'down'}">${pd(x[2])}</b></div>`;
     const mAt = ROSH_MODEL.at ? new Date(ROSH_MODEL.at * 1000).toLocaleString('ru-RU') : '';
     const power = `<section class="rosh-sec rosh-power"><h2>Сила героев и связки</h2>
-      <p class="muted">Посчитано по ${num(ROSH_MODEL.runs)} забегам всех игроков с выхода обновления (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}). Сила героя очищена от влияния напарников: учитывается, с кем он обычно играет. Процент у связки — насколько пара поднимает шанс победы сверх силы самих героев.</p>
+      <p class="muted">Посчитано по ${num(ROSH_MODEL.runs)} забегам всех игроков за последние дни (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}). Сила героя очищена от влияния напарников. Процент у связки — насколько пара поднимает шанс победы сверх силы самих героев.</p>
       <div class="rp-cols"><div><h3>Сильные</h3>${ord.slice(0, strongCut).map(hrow).join('')}</div><div><h3>Слабее среднего</h3>${ord.slice(strongCut).map(hrow).join('')}</div>
       <div><h3>Лучшие связки</h3>${pr.slice(0, 12).map(prow).join('')}<h3>Худшие связки</h3>${pr.slice(-8).reverse().map(prow).join('')}</div></div>
     </section>`;
 
     $('#roshbody').innerHTML = prog + draft + power;
+    roshBind(ctx);
+  }
 
-    // ---- обработчики ----
-    $('#roshbody').onclick = (e) => {
-      const b = e.target.closest('.rh');
-      if (!b) return;
-      const a = Number(b.dataset.a), h = Number(b.dataset.h), o = roshOvGet();
-      const cur = o[a] && o[a][h];
-      o[a] = o[a] || {};
-      if (cur === undefined) o[a][h] = 1; else if (cur === 1) o[a][h] = 0; else delete o[a][h];
-      roshOvSet(o);
-      render();
+  function roshBind(ctx) {
+    const { S } = ctx;
+    const form = $('#roshform');
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const out = [], bad = [];
+      for (let i = 0; i < 4; i++) {
+        const v = form['p' + i].value.trim();
+        if (!v) { out.push(0); continue; }
+        const a = parseAccount(v);
+        if (typeof a === 'number' && a > 0) out.push(a); else { out.push(0); bad.push(i + 1); }
+      }
+      if (bad.length) { $('#roshbody').innerHTML = `<div class="empty"><b>Не получилось распознать профиль</b>Позиция ${bad.join(', ')}: нужна ссылка с цифрами или Friend ID. Короткая ссылка Steam вида …/id/ник не подойдёт.</div>`; return; }
+      if (out.join() === S.ids.join()) return;
+      S.ids = out; S.plan = null;
+      if (!ctx.room) history.replaceState(null, '', '#/roshan?p=' + out.join(','));
+      await roshLoadPlayers(ctx);
+      roshRebuild(ctx);
+      ctx.commit();
     };
+    const nw = $('#roomnew');
+    if (nw) nw.onclick = () => {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => 'abcdefghijkmnopqrstuvwxyz23456789'[b % 33]).join('');
+      lsSet('dc_rosh_room_' + id, Object.assign({}, S, { at: Date.now(), by: ROSH.me }));
+      go('#/roshan?room=' + id);
+    };
+    const cp = $('#roomcopy');
+    if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(location.href); cp.textContent = 'Ссылка скопирована'; } catch { prompt('Скопируйте ссылку на комнату:', location.href); } };
+    const me = $('#roomme');
+    if (me) me.onchange = () => { ctx.meIdx = Number(me.value); lsSet('dc_rosh_me_' + ctx.room, ctx.meIdx); roshPaint(ctx); };
     const unk = $('#roshunk');
-    if (unk) unk.onchange = () => go('#/roshan?p=' + ctx.ids.join(',') + (unk.checked ? '&u=1' : ''));
+    if (unk) unk.onchange = () => { S.u = unk.checked ? 1 : 0; ctx.commit(); };
     const re = $('#roshre');
-    if (re) re.onclick = () => go('#/roshan?p=' + ctx.ids.join(',') + (ctx.unknownAsDone ? '&u=1' : '') + '&rebuild=1');
-    document.querySelectorAll('.dg-done input').forEach((c) => {
+    if (re) re.onclick = () => { roshRebuild(ctx); ctx.commit(); };
+    document.querySelectorAll('.seg [data-tab]').forEach((b) => { b.onclick = () => { ctx.tab = b.dataset.tab; roshPaint(ctx); }; });
+
+    const body = $('#roshbody');
+    body.onclick = (e) => {
+      const card = e.target.closest('[data-card]');
+      if (card) ctx.pasteTo = Number(card.dataset.card);
+      const b = e.target.closest('.rh[data-a]');
+      if (b) {
+        const a = Number(b.dataset.a), h = Number(b.dataset.h);
+        const o = (S.ov[a] = S.ov[a] || {});
+        if (o[h] === undefined) o[h] = 1; else if (o[h] === 1) o[h] = 0; else delete o[h];
+        return ctx.commit();
+      }
+      const l = e.target.closest('.rh[data-lk]');
+      if (l) {
+        const a = Number(l.dataset.lk), h = Number(l.dataset.h);
+        const set = new Set((S.lk[a] || []).map(Number));
+        if (set.has(h)) set.delete(h); else set.add(h);
+        S.lk[a] = [...set];
+        return ctx.commit();
+      }
+      const la = e.target.closest('[data-lkall]');
+      if (la) {
+        const a = Number(la.dataset.lkall);
+        S.lk[a] = la.dataset.v === 'start' ? ctx.M.heroes.filter((h) => !DCDraft.STARTERS.includes(h)) : [];
+        return ctx.commit();
+      }
+      const sh = e.target.closest('[data-shot]');
+      if (sh) { const inp = body.querySelector(`[data-shotfile="${sh.dataset.shot}"]`); if (inp) inp.click(); return; }
+      const op = e.target.closest('[data-game]');
+      if (op) return roshGameModal(ctx, Number(op.dataset.game));
+      const pk = e.target.closest('[data-pick]');
+      if (pk) { const [g, i] = pk.dataset.pick.split(':').map(Number); return roshPicker(ctx, g, i, pk); }
+    };
+    body.querySelectorAll('[data-shotfile]').forEach((inp) => {
+      inp.onchange = () => { if (inp.files && inp.files[0]) roshShot(ctx, Number(inp.dataset.shotfile), inp.files[0]); inp.value = ''; };
+    });
+    document.onpaste = (e) => {
+      if (ctx.view !== ROSH.view || !location.hash.startsWith('#/roshan')) return;
+      const f = [...(e.clipboardData ? e.clipboardData.items : [])].find((x) => x.type.startsWith('image/'));
+      if (!f) return;
+      let i = ctx.pasteTo;
+      if (i < 0 && ctx.meIdx >= 0) i = ctx.meIdx;
+      if (i < 0) { const named = ctx.players.map((p, k) => (p.a ? k : -1)).filter((k) => k >= 0); if (named.length === 1) i = named[0]; }
+      if (i < 0 || !ctx.players[i] || !ctx.players[i].a) { alert('Сначала нажмите на карточку игрока, к которому относится скриншот.'); return; }
+      roshShot(ctx, i, f.getAsFile());
+    };
+    body.querySelectorAll('.dg-done input').forEach((c) => {
       c.onchange = () => {
-        const g = plan.games[Number(c.dataset.g)];
+        const g = S.plan.games[Number(c.dataset.g)];
         g.done = c.checked ? 1 : 0;
         // отметка «игра пройдена» = у каждого указанного игрока его герой из этой игры пройден
-        const o = roshOvGet();
-        g.s.forEach(([h, free], i) => { const a = ctx.ids[i]; if (!a || free) return; o[a] = o[a] || {}; if (g.done) o[a][h] = 1; else delete o[a][h]; });
-        roshOvSet(o);
-        plan.sig = JSON.stringify(players.map((p) => (p.a ? heroes.filter((h) => !(o[p.a] && o[p.a][h] === 1) && !p.st[h].done) : null)));
-        roshPlanSet(ctx.teamKey, plan);
-        c.closest('table').querySelectorAll(`tr > :nth-child(${Number(c.dataset.g) + 2})`).forEach((x) => x.classList.toggle('done', !!g.done));
+        g.s.forEach(([h, free], i) => { const a = S.ids[i]; if (!a || free) return; const o = (S.ov[a] = S.ov[a] || {}); if (g.done) o[h] = 1; else delete o[h]; });
+        S.plan.sig = roshNeeds(ctx);
+        ctx.commit();
       };
     });
+  }
+
+  /** Замена героя в своей строке: меняем местами с другой игрой той же строки. */
+  function roshPicker(ctx, g, i, anchor) {
+    const { S, M } = ctx;
+    const games = S.plan.games, row = games.map((x) => x.s[i]);
+    const [cur, free] = games[g].s[i];
+    const inCol = (k, h, except) => games[k].s.some((x, j) => j !== except && x[0] === h);
+    const L = new Set(((S.ids[i] && S.lk[S.ids[i]]) || []).map(Number));
+    let opts;
+    if (free) {
+      opts = M.heroes.filter((h) => h !== cur && !L.has(h)).map((h) => ({ h, ok: !inCol(g, h, i), why: 'уже есть в этой игре' }));
+    } else {
+      opts = row.map((x, k) => ({ k, h: x[0], free: x[1] })).filter((x) => x.k !== g && !x.free).map((x) => {
+        const why = inCol(g, x.h, i) ? 'уже есть в этой игре' : inCol(x.k, cur, i) ? `${heroName(cur)} уже есть в игре ${x.k + 1}` : games[g].first && L.has(x.h) ? 'закрыт — в первой игре нельзя' : '';
+        return { h: x.h, k: x.k, ok: !why, why };
+      });
+    }
+    opts.sort((a, b) => (b.ok - a.ok) || heroName(a.h).localeCompare(heroName(b.h)));
+    const box = $('#roshmodal');
+    box.hidden = false;
+    box.innerHTML = `<div class="rmodal-card pick"><div class="rmodal-h"><b>Игра ${g + 1}, позиция ${i + 1}: вместо ${esc(heroName(cur))}</b><button type="button" class="x" data-close>×</button></div>
+      <p class="muted">${free ? 'Все нужные герои у игрока пройдены — выберите, кем помочь команде.' : 'Герой поменяется местами с выбранным из этой же строки, так что каждый по-прежнему пройдёт всех.'}</p>
+      <div class="pick-grid">${opts.map((o) => `<button type="button" class="pick-o" ${o.ok ? '' : 'disabled'} data-ph="${o.h}" data-pk="${o.k == null ? '' : o.k}" title="${o.ok ? (o.k != null ? 'сейчас в игре ' + (o.k + 1) : '') : esc(o.why)}">${H[o.h] ? `<img src="${CDN}${H[o.h].img}" alt="">` : ''}<span>${esc(heroName(o.h))}${o.k != null ? `<small>${o.ok ? 'из игры ' + (o.k + 1) : esc(o.why)}</small>` : o.ok ? '' : `<small>${esc(o.why)}</small>`}</span></button>`).join('')}</div></div>`;
+    box.onclick = (e) => {
+      if (e.target === box || e.target.closest('[data-close]')) { box.hidden = true; box.innerHTML = ''; return; }
+      const b = e.target.closest('.pick-o');
+      if (!b || b.disabled) return;
+      const h = Number(b.dataset.ph);
+      if (free) games[g].s[i] = [h, 1];
+      else { const k = Number(b.dataset.pk); games[k].s[i] = [cur, 0]; games[g].s[i] = [h, 0]; }
+      box.hidden = true; box.innerHTML = '';
+      ctx.commit();
+    };
+  }
+
+  /** Разбор игры: сувениры, предметы, прокачка, примочки и запасные варианты для каждого героя. */
+  async function roshGameModal(ctx, g) {
+    const box = $('#roshmodal');
+    box.hidden = false;
+    box.innerHTML = '<div class="rmodal-card"><p class="muted">Загружаю сборки…</p></div>';
+    if (!ROSH_BUILDS) ROSH_BUILDS = await getJSON('data/builds.json').catch(() => ({ h: {} }));
+    if (!ROSH_SOUV) ROSH_SOUV = await getJSON('data/souvenirs.json').catch(() => ({ pools: {}, flex: {}, names: {} }));
+    const { S, M } = ctx;
+    const game = S.plan.games[g];
+    const relic = (k) => { const it = Object.values(ITEMS).find((x) => x.k === 'dark_carnival_relic_' + k); return { n: it ? it.n : (ROSH_SOUV.names && ROSH_SOUV.names[k]) || k.replace(/_/g, ' '), img: it && it.img }; };
+    const rchip = (k, extra) => { const r = relic(k); return `<span class="rchip">${r.img ? `<img src="${src(r.img)}" alt="" onerror="this.remove()">` : ''}<b>${esc(r.n)}</b>${extra || ''}</span>`; };
+    const itemByKey = (k) => KEYIDX[k] || 0;
+    const pct = (v) => Math.round(v * 100) + '%';
+    const heroesIn = game.s.map((x) => x[0]);
+    // связки этой игры
+    const pairs = [];
+    for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) { const i = M.idx.get(heroesIn[a]), j = M.idx.get(heroesIn[b]); if (i != null && j != null) pairs.push([heroesIn[a], heroesIn[b], M.c[i * M.n + j] - M.meanC]); }
+    pairs.sort((x, y) => y[2] - x[2]);
+    const pd = (v) => { const d = (DCDraft.sig(M.avgZ + v) - DCDraft.sig(M.avgZ)) * 100; return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
+    const z = DCDraft.gameZ(M, heroesIn);
+    const cards = game.s.map(([h, free], i) => {
+      const p = ctx.players[i] || {};
+      const B = ROSH_BUILDS.h && ROSH_BUILDS.h[h];
+      const pool = (ROSH_SOUV.pools && ROSH_SOUV.pools[h]) || [];
+      const who = `${p.a ? esc(p.name) : 'позиция ' + (i + 1)}${free ? ' · герой уже пройден, играет в помощь' : ''}`;
+      const head = `<div class="g-head">${H[h] ? `<img src="${CDN}${H[h].img}" alt="">` : ''}<div><b>${esc(heroName(h))}</b><span>${who}</span></div></div>`;
+      if (!B) return `<article class="g-card">${head}<p class="muted">Побед на этом герое в базе пока мало — сборка появится, когда сборщик найдёт быстрые победы.</p>${pool.length ? `<h4>Сувениры героя</h4><div class="rchips">${pool.map((k) => rchip(k)).join('')}</div>` : ''}</article>`;
+      const best = B.rl[0];
+      const seen = new Set(B.rl.map((x) => x[0]));
+      const alts = (B.alt || []).slice(1, 4);
+      return `<article class="g-card">${head}
+        <p class="g-src">По ${B.n} самым быстрым победам${B.post ? ' после обновления' : ''}: медиана ${DC.fmtTime(B.med)}, лучшее ${DC.fmtTime(B.best)}.</p>
+        ${best ? `<h4>Какой сувенир брать</h4><div class="g-best">${rchip(best[0], `<small>берут в ${pct(best[1])} быстрых побед · в среднем ${DC.fmtTime(best[2])}</small>`)}</div>
+          ${B.alt && B.alt[0] ? `<div class="g-with"><span>С ним собирают:</span>${B.alt[0].it.map(([id]) => itemSlot(id)).join('')}</div>` : ''}
+          <div class="rchips">${B.rl.slice(1, 6).map(([k, sh, d]) => rchip(k, `<small>${pct(sh)} · ${DC.fmtTime(d)}</small>`)).join('')}</div>` : ''}
+        ${alts.length ? `<h4>Если этот сувенир не выпал</h4>${alts.map((a) => `<div class="g-alt">${rchip(a.rl, `<small>${a.n} ${plural(a.n, 'победа', 'победы', 'побед')} · ${DC.fmtTime(a.d)}</small>`)}<div class="g-with">${a.it.map(([id]) => itemSlot(id)).join('')}</div>${a.af.length ? `<div class="g-afx">${a.af.slice(0, 3).map(([k]) => `<span>${esc(affixInfo(k).title)}</span>`).join('')}</div>` : ''}</div>`).join('')}` : ''}
+        ${B.ord && B.ord.length ? `<h4>Порядок покупок</h4><div class="buys">${B.ord.map(([k, mins]) => `<div class="buy">${itemSlot(itemByKey(k))}~${Math.round(mins)} мин</div>`).join('')}</div>` : ''}
+        <h4>Предметы к концу забега</h4><div class="g-items">${B.it.map(([id, sh]) => `<div class="buy">${itemSlot(id)}${pct(sh)}</div>`).join('')}</div>
+        ${B.ab && B.ab.length ? `<h4>Прокачка</h4><div class="skills">${B.ab.map((a, k) => abilityIcon(a, k + 1)).join('')}</div>` : ''}
+        ${B.af && B.af.length ? `<h4>Примочки, которые берут чаще всего</h4><div class="affx">${B.af.slice(0, 8).map(([k, sh, lv]) => { const a = affixInfo(k); return `<span class="afx lv${Math.min(5, Math.round(lv))}" title="${esc(a.title)}">${a.img ? `<img src="${src(a.img)}" alt="" onerror="this.remove()">` : ''}<span>${esc(a.title)}</span><b>${pct(sh)}</b></span>`; }).join('')}</div>` : ''}
+        ${pool.length ? `<details class="g-pool"><summary>Все сувениры героя (${pool.length})</summary><div class="rchips">${pool.map((k) => rchip(k, seen.has(k) ? '<small>берут в быстрых победах</small>' : '')).join('')}</div></details>` : ''}
+      </article>`;
+    }).join('');
+    box.innerHTML = `<div class="rmodal-card wide"><div class="rmodal-h"><b>Игра ${g + 1}</b><span class="muted">оценка шанса по всем сложностям: ${Math.round(DCDraft.sig(z) * 100)}%</span><button type="button" class="x" data-close>×</button></div>
+      ${pairs.length ? `<p class="g-pairs">Связки в этой игре: ${pairs.slice(0, 3).map((x) => `${esc(heroName(x[0]))} + ${esc(heroName(x[1]))} <b class="${x[2] > 0 ? 'up' : 'down'}">${pd(x[2])}</b>`).join(', ')}</p>` : ''}
+      <p class="muted">Сувениры, предметы и примочки — по самым быстрым победам из базы сайта. Сувениры предлагаются случайно, поэтому для каждого героя показаны запасные варианты.</p>
+      <div class="g-cards">${cards}</div></div>`;
+    box.onclick = (e) => { if (e.target === box || e.target.closest('[data-close]')) { box.hidden = true; box.innerHTML = ''; } };
+  }
+
+  // ---------- скриншот прогресса ----------
+  /** Венгерский алгоритм: лучшее взаимное соответствие значков и героев (cost — матрица n×m, n ≤ m). */
+  function hungarian(cost) {
+    const n = cost.length, m = cost[0].length, INF = 1e18;
+    const u = new Array(n + 1).fill(0), v = new Array(m + 1).fill(0), p = new Array(m + 1).fill(0), way = new Array(m + 1).fill(0);
+    for (let i = 1; i <= n; i++) {
+      p[0] = i; let j0 = 0;
+      const minv = new Array(m + 1).fill(INF), used = new Array(m + 1).fill(false);
+      do {
+        used[j0] = true; const i0 = p[j0]; let delta = INF, j1 = 0;
+        for (let j = 1; j <= m; j++) if (!used[j]) {
+          const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+          if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+          if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+        }
+        for (let j = 0; j <= m; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+        j0 = j1;
+      } while (p[j0] !== 0);
+      do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+    }
+    const res = new Array(n).fill(-1);
+    for (let j = 1; j <= m; j++) if (p[j]) res[p[j] - 1] = j - 1;
+    return res;
+  }
+  /** Скриншот достижения → какие герои цветные (пройдены), какие серые. */
+  async function readProgressShot(file, heroes) {
+    if (!ROSH_ICONS) ROSH_ICONS = await getJSON('data/hero_icons.json');
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / bmp.width);
+    const W = Math.round(bmp.width * scale), Hh = Math.round(bmp.height * scale);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = Hh;
+    const cx = cv.getContext('2d', { willReadFrequently: true }); cx.drawImage(bmp, 0, 0, W, Hh);
+    const px = cx.getImageData(0, 0, W, Hh).data;
+    // фон — самый частый цвет
+    const hist = new Map();
+    for (let i = 0; i < px.length; i += 8) { const k = (px[i] >> 2) << 12 | (px[i + 1] >> 2) << 6 | (px[i + 2] >> 2); hist.set(k, (hist.get(k) || 0) + 1); }
+    let bk = 0, bc = -1; for (const [k, c] of hist) if (c > bc) { bc = c; bk = k; }
+    const bg = [((bk >> 12) & 63) * 4 + 2, ((bk >> 6) & 63) * 4 + 2, (bk & 63) * 4 + 2];
+    const mask = new Uint8Array(W * Hh);
+    for (let i = 0, j = 0; j < mask.length; i += 4, j++) mask[j] = Math.abs(px[i] - bg[0]) + Math.abs(px[i + 1] - bg[1]) + Math.abs(px[i + 2] - bg[2]) > 40 ? 1 : 0;
+    const segs = (len, at, gap) => { const out = []; let s = -1, last = -10; for (let i = 0; i < len; i++) if (at(i)) { if (s < 0) s = i; else if (i - last > gap) { out.push([s, last]); s = i; } last = i; } if (s >= 0) out.push([s, last]); return out; };
+    const rowHas = (y) => { for (let x = 0; x < W; x++) if (mask[y * W + x]) return true; return false; };
+    const cand = [];
+    for (const [y0, y1] of segs(Hh, rowHas, 2)) {
+      const h = y1 - y0 + 1;
+      if (h < 14) continue;
+      const colHas = (x) => { for (let y = y0; y <= y1; y++) if (mask[y * W + x]) return true; return false; };
+      for (const [x0, x1] of segs(W, colHas, 2)) { const w = x1 - x0 + 1; if (w > 0.6 * h && w < 1.4 * h) cand.push([x0, y0, w, h]); }
+    }
+    if (!cand.length) throw new Error('Не нашёл на картинке значков героев.');
+    const sizes = cand.map((c) => c[3]).sort((a, b) => a - b), med = sizes[Math.floor(sizes.length / 2)];
+    const boxes = cand.filter((c) => Math.abs(c[3] - med) < med * 0.3);
+    if (boxes.length < 10) throw new Error('Нашёл слишком мало значков — пришлите скриншот всего блока достижения.');
+    const S12 = 12, sm = document.createElement('canvas'); sm.width = S12; sm.height = S12;
+    const sx = sm.getContext('2d', { willReadFrequently: true }); sx.imageSmoothingQuality = 'high';
+    const norm = (a) => { const m = a.reduce((x, y) => x + y, 0) / a.length; const d = a.map((x) => x - m); const n = Math.sqrt(d.reduce((x, y) => x + y * y, 0)) || 1; return d.map((x) => x / n); };
+    const feats = [], sats = [];
+    for (const [x, y, w, h] of boxes) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, ss = 0, sn = 0;
+      for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) if (mask[yy * W + xx]) {
+        x0 = Math.min(x0, xx); y0 = Math.min(y0, yy); x1 = Math.max(x1, xx); y1 = Math.max(y1, yy);
+        const i = (yy * W + xx) * 4, mx = Math.max(px[i], px[i + 1], px[i + 2]), mn = Math.min(px[i], px[i + 1], px[i + 2]);
+        ss += (mx - mn) / (mx + 1e-6); sn++;
+      }
+      sx.clearRect(0, 0, S12, S12); sx.drawImage(cv, x0, y0, x1 - x0 + 1, y1 - y0 + 1, 0, 0, S12, S12);
+      const q = sx.getImageData(0, 0, S12, S12).data, g = [];
+      for (let i = 0; i < S12 * S12; i++) g.push(0.299 * q[i * 4] + 0.587 * q[i * 4 + 1] + 0.114 * q[i * 4 + 2]);
+      feats.push(norm(g)); sats.push(ss / Math.max(1, sn));
+    }
+    const ids = heroes.filter((h) => ROSH_ICONS[h]);
+    const tpl = ids.map((h) => norm(Array.from(atob(ROSH_ICONS[h]), (c) => c.charCodeAt(0))));
+    const corr = feats.map((f) => tpl.map((t) => f.reduce((s, v, i) => s + v * t[i], 0)));
+    let asg;
+    if (feats.length <= ids.length) asg = hungarian(corr.map((r) => r.map((c) => -c)));
+    else asg = corr.map((r) => r.indexOf(Math.max(...r)));
+    const res = feats.map((f, k) => ({ h: ids[asg[k]], c: corr[k][asg[k]], done: sats[k] > 0.15 })).filter((r) => r.h != null);
+    return { found: boxes.length, res, weak: res.filter((r) => r.c < 0.5).length };
+  }
+  async function roshShot(ctx, i, file) {
+    const p = ctx.players[i], out = $('#shotres' + i);
+    if (!p || !p.a) return;
+    if (out) out.textContent = 'Читаю скриншот…';
+    try {
+      const r = await readProgressShot(file, ctx.M.heroes);
+      const o = (ctx.S.ov[p.a] = ctx.S.ov[p.a] || {});
+      for (const x of r.res) o[x.h] = x.done ? 1 : 0;
+      ctx.S.sc[p.a] = Date.now();
+      const done = r.res.filter((x) => x.done).length;
+      ctx.commit();
+      const el = $('#shotres' + i);
+      if (el) el.textContent = `Скриншот прочитан: нашёл ${r.found} ${plural(r.found, 'значок', 'значка', 'значков')}, пройдено ${done}.${r.found < ctx.M.n ? ' Часть героев не попала в кадр — их отметки не тронуты.' : ''}${r.weak ? ` ${r.weak} ${plural(r.weak, 'значок', 'значка', 'значков')} узнал неуверенно — проверьте.` : ''}`;
+    } catch (e) {
+      if (out) out.textContent = e.message || 'Не получилось прочитать скриншот.';
+    }
   }
 
   /** Заявка на проверку сложности: сложность есть только в записи матча, её читает сборщик. */
@@ -323,10 +698,10 @@
     const title = 'Команда: ' + accs.join(', ');
     const body = 'Проверить сложность побед для вкладки «Бейби Рошан».\nИгроки (Friend ID): ' + accs.join(', ') + '\n\nЗаявку можно закрыть, когда курьер получен.';
     const url = `https://github.com/${ROSH_REPO}/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
-    return `<div class="me-help rosh-track"><b>Как сайт узнаёт, на какой сложности была победа</b>
-      <p>В общих данных матча сложности нет — она записана только в записи матча (реплее). Сборщик сайта умеет её читать, но только для тех, кого попросили проверить. Отправьте заявку — дальше всё само: примерно раз в полчаса сайт берёт новые победы игроков, читает сложность и отмечает героев.</p>
+    return `<details class="me-help rosh-track"><summary><b>Без скриншота: автоматическая проверка сложности</b></summary>
+      <p>Сложность победы записана только в записи матча (реплее). Сборщик сайта умеет её читать для тех, кого попросили проверить: отправьте заявку — дальше примерно раз в полчаса он берёт новые победы игроков и отмечает героев сам.</p>
       <p><a class="btn" href="${url}" target="_blank" rel="noopener">Отправить заявку на проверку</a></p>
-      <p>Откроется GitHub с готовым текстом — нужна учётная запись GitHub, останется нажать «Create». Записи матчей Valve хранит около двух недель, поэтому старые победы может не получиться проверить — их можно отметить вручную.</p></div>`;
+      <p>Откроется GitHub с готовым текстом — нужна учётная запись GitHub, останется нажать «Create». Записи матчей Valve хранит около двух недель.</p></details>`;
   }
 
   // ================= РЕКОРДЫ =================

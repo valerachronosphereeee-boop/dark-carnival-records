@@ -30,6 +30,7 @@ const DETAIL_KEYS = ['pl', 'ab', 'bp', 'af', 'rl'];
 const UPDATE_TS = 1796853600, UPDATE_MATCH = 9131150000;
 const TEAM_OUT = path.join(ROOT, 'site', 'data', 'team.json');       // какие игроки отслеживаются и что про них известно
 const MODEL_OUT = path.join(ROOT, 'site', 'data', 'draft_model.json'); // сила героев и связок для драфта
+const BUILDS_OUT = path.join(ROOT, 'site', 'data', 'builds.json');   // сборки по героям для драфта
 const TEAM_MAX = 40;              // сколько игроков проверяем одновременно
 const MODEL_EVERY = 6 * 3600_000; // как часто обновлять модель драфта
 const LB_OD_PER_RUN = 150;     // сколько игроков за запуск пересчитывать по полной истории на OpenDota
@@ -244,6 +245,10 @@ class Store {
     this.lbSavedAt = Date.now();
   }
   /** Подробности матчей отдельными файлами: сайт грузит их только на странице матча. */
+  /** Сборки по героям: сувениры, предметы, прокачка и примочки самых быстрых побед. */
+  writeBuilds() {
+    writeJSON(BUILDS_OUT, buildStats(this.matches));
+  }
   writeDetails() {
     fs.rmSync(DETAIL_DIR, { recursive: true, force: true });
     fs.mkdirSync(DETAIL_DIR, { recursive: true });
@@ -289,7 +294,7 @@ class Store {
         return dx ? { ...m, p, dx: 1 } : m;
       }),
     });
-    if (final) this.writeDetails();
+    if (final) { this.writeDetails(); try { this.writeBuilds(); } catch (e) { log('сборки: ошибка —', e.message); } }
   }
 }
 
@@ -971,7 +976,79 @@ async function runOnce(cfg, store, minutes) {
   return { behind };
 }
 
-module.exports = { loadConfig, Store, runOnce, addMatch, NET };
+/**
+ * Сводка сборок по героям из самых быстрых побед (после обновления, если их хватает).
+ * rl — сувениры: [ключ, доля, среднее время, число]; it — предметы в конце: [id, доля];
+ * ord — порядок покупок: [ключ, медиана минут, доля]; ab — прокачка по уровням; af — примочки: [ключ, доля, ср. уровень];
+ * alt — альтернативы: сборка для каждого из популярных сувениров.
+ */
+const CONSUMABLES = new Set(['tpscroll', 'ward_observer', 'ward_sentry', 'ward_dispenser', 'clarity', 'flask', 'tango', 'tango_single', 'enchanted_mango', 'faerie_fire', 'smoke_of_deceit', 'dust', 'blood_grenade', 'famango', 'great_famango', 'greater_famango', 'cheese', 'aegis', 'branches', 'courier']);
+function buildStats(matches) {
+  let KEY = {};
+  try { const I = JSON.parse(fs.readFileSync(path.join(ROOT, 'site', 'data', 'items.json'), 'utf8')); for (const [id, v] of Object.entries(I)) if (v && v.k) KEY[id] = v.k; } catch { KEY = {}; }
+  const okItem = (id) => id && !CONSUMABLES.has(KEY[id] || '') && !(KEY[id] || '').startsWith('dark_carnival_affix_') && !(KEY[id] || '').startsWith('recipe_');
+  const by = {};
+  for (const m of matches) {
+    if (!m.win) continue;
+    for (const p of m.p) (by[p.h] = by[p.h] || []).push({ m, p });
+  }
+  const top = (map, n, total) => [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, c]) => [k, +(c / total).toFixed(3)]);
+  const out = { at: Math.floor(Date.now() / 1000), h: {} };
+  for (const [h, all] of Object.entries(by)) {
+    const post = all.filter((x) => x.m.t >= UPDATE_TS);
+    const pool = (post.length >= 20 ? post : all).sort((a, b) => a.m.d - b.m.d).slice(0, 80);
+    const n = pool.length;
+    if (n < 3) continue;
+    const durs = pool.map((x) => x.m.d).sort((a, b) => a - b);
+    const med = durs[Math.floor(n / 2)];
+    // сувениры
+    const rl = new Map(), rlD = new Map(), withRl = pool.filter((x) => Array.isArray(x.p.rl));
+    for (const x of withRl) for (const k of new Set(x.p.rl)) { rl.set(k, (rl.get(k) || 0) + 1); rlD.set(k, (rlD.get(k) || 0) + x.m.d); }
+    const nr = withRl.length;
+    const rlArr = [...rl.entries()].map(([k, c]) => [k, +(c / nr).toFixed(3), Math.round(rlD.get(k) / c), c])
+      .sort((a, b) => b[3] * (med / b[2]) - a[3] * (med / a[2])).slice(0, 10);
+    // предметы в конце
+    const it = new Map();
+    for (const x of pool) for (const id of new Set([...(x.p.it || []), ...(x.p.bp || [])])) if (okItem(id)) it.set(id, (it.get(id) || 0) + 1);
+    // порядок покупок
+    const firstBuy = new Map(); let npl = 0;
+    for (const x of pool) {
+      if (!x.p.pl || !x.p.pl.length) continue;
+      npl++;
+      const seen = new Set();
+      for (const [tm, key] of x.p.pl) { if (seen.has(key) || CONSUMABLES.has(key) || key.startsWith('recipe_')) continue; seen.add(key); (firstBuy.get(key) || firstBuy.set(key, []).get(key)).push(tm); }
+    }
+    const ord = npl >= 3 ? [...firstBuy.entries()].filter(([, t]) => t.length / npl >= 0.3).map(([k, t]) => { t.sort((a, b) => a - b); return [k, +(t[Math.floor(t.length / 2)] / 60).toFixed(1), +(t.length / npl).toFixed(2)]; }).sort((a, b) => a[1] - b[1]).slice(0, 14) : [];
+    // прокачка: самая частая способность на каждом уровне
+    const ab = [];
+    const withAb = pool.filter((x) => x.p.ab && x.p.ab.length);
+    for (let i = 0; i < 18; i++) {
+      const c = new Map(); let t = 0;
+      for (const x of withAb) if (x.p.ab[i]) { c.set(x.p.ab[i], (c.get(x.p.ab[i]) || 0) + 1); t++; }
+      if (t < Math.max(2, withAb.length * 0.4)) break;
+      ab.push([...c.entries()].sort((a, b) => b[1] - a[1])[0][0]);
+    }
+    // примочки
+    const af = new Map(), afL = new Map(), withAf = pool.filter((x) => Array.isArray(x.p.af));
+    for (const x of withAf) for (const [k, lv] of x.p.af) { af.set(k, (af.get(k) || 0) + 1); afL.set(k, (afL.get(k) || 0) + lv); }
+    const afArr = [...af.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, c]) => [k, +(c / Math.max(1, withAf.length)).toFixed(3), +(afL.get(k) / c).toFixed(1)]);
+    // альтернативы: что собирают с каждым из популярных сувениров
+    const alt = rlArr.slice(0, 4).map(([k]) => {
+      const sub = withRl.filter((x) => x.p.rl.includes(k));
+      const it2 = new Map(), af2 = new Map(), rl2 = new Map();
+      for (const x of sub) {
+        for (const id of new Set([...(x.p.it || []), ...(x.p.bp || [])])) if (okItem(id)) it2.set(id, (it2.get(id) || 0) + 1);
+        for (const [a] of x.p.af || []) af2.set(a, (af2.get(a) || 0) + 1);
+        for (const r of x.p.rl) if (r !== k) rl2.set(r, (rl2.get(r) || 0) + 1);
+      }
+      return { rl: k, n: sub.length, d: Math.round(sub.reduce((a, x) => a + x.m.d, 0) / sub.length), it: top(it2, 6, sub.length), af: top(af2, 5, sub.length), with: top(rl2, 3, sub.length) };
+    });
+    out.h[h] = { n, nAll: all.length, post: post.length >= 20, med, best: durs[0], rl: rlArr, nr, it: top(it, 10, n), ord, npl, ab, af: afArr, naf: withAf.length, alt };
+  }
+  return out;
+}
+
+module.exports = { loadConfig, Store, runOnce, addMatch, NET, buildStats };
 
 if (require.main === module) {
   (async () => {

@@ -416,3 +416,78 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 15px; }
 .afx.lv2 b { background: #6fbf73; } .afx.lv3 b { background: #5b9be0; } .afx.lv4 b { background: #a979e0; } .afx.lv5 b { background: #e6b450; }
 .afx.relic { border-color: var(--brass); }
 .afx span { overflow-wrap: anywhere; }
+
+/* ---------- Бейби Рошан ---------- */
+.rosh-h1 { font: 400 44px/1.05 var(--display); margin: 6px 0 10px; color: var(--brass-hi); }
+.rosh h2 { font: 400 30px/1.1 var(--display); margin: 0 0 8px; }
+.rosh h3 { font: 600 15px/1.2 var(--ui); color: var(--brass); margin: 14px 0 8px; }
+.rosh-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 10px; align-items: end; margin: 22px 0 6px; }
+.rosh-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--ash); }
+.rosh-form .inp { padding: 9px 10px; font-size: 15px; }
+.rosh-note { font-size: 14px; margin: 4px 0 0; }
+.rosh-sec { margin-top: 34px; }
+.rosh-chk { display: inline-flex; gap: 8px; align-items: center; color: var(--ash); margin: 4px 0 12px; cursor: pointer; }
+.rosh-player { padding: 12px 14px; border: 1px solid var(--steel-600); border-radius: var(--r-md); background: var(--steel-850); margin-bottom: 10px; }
+.rosh-ph { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-bottom: 10px; }
+.rosh-ph > b { color: var(--brass); font-weight: 600; }
+.rosh-cnt { margin-left: auto; color: var(--ash); }
+.rosh-cnt b { color: var(--text); }
+.rosh-tr { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--steel-600); color: var(--ash); }
+.rosh-tr.on { border-color: var(--patina); color: #9fd6c6; }
+.rh-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); gap: 6px; }
+.rh { position: relative; padding: 0; border: 2px solid transparent; border-radius: var(--r-sm); background: none; cursor: pointer; line-height: 0; }
+.rh img, .rh .noimg { width: 100%; aspect-ratio: 16 / 9; height: auto; border-radius: 2px; }
+.rh.todo img { filter: grayscale(1) brightness(.45); }
+.rh.maybe { border-color: var(--brass-lo); border-style: dashed; }
+.rh.maybe img { filter: grayscale(.6) brightness(.75); }
+.rh.ok { border-color: var(--patina); }
+.rh.man::after { content: ''; position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--brass-hi); }
+.rh:focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 1px; }
+.rosh-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ash); margin-top: 6px; }
+.rh-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; border: 2px solid var(--steel-600); }
+.rh-dot.ok { border-color: var(--patina); }
+.rh-dot.maybe { border-color: var(--brass-lo); border-style: dashed; }
+.rosh-track { margin-top: 16px; }
+.rosh-track .btn { display: inline-block; text-decoration: none; }
+.rosh-dh { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; justify-content: space-between; }
+.rosh-warn { color: var(--brass-hi); border-left: 3px solid var(--brass); padding: 4px 10px; }
+.draft-wrap { overflow-x: auto; margin-top: 12px; border: 1px solid var(--steel-600); border-radius: var(--r-md); }
+table.draft { border-collapse: collapse; font-size: 13px; }
+.draft th, .draft td { padding: 6px; border-right: 1px solid #262e38; border-bottom: 1px solid #262e38; vertical-align: top; }
+.draft tbody th, .draft tfoot th, .draft thead th:first-child { position: sticky; left: 0; z-index: 1; background: var(--steel-800); text-align: left; font-weight: 500; white-space: nowrap; max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.draft thead th { background: var(--steel-850); font-weight: 500; min-width: 92px; }
+.dg-n { color: var(--text); }
+.dg-g { font-size: 12px; margin-top: 2px; }
+.dg-g.strong { color: #9fd6c6; }
+.dg-g.mid { color: var(--ash); }
+.dg-g.hard { color: #d8707e; }
+.dc { position: relative; width: 84px; }
+.dc img, .dc .noimg { width: 84px; height: 47px; border-radius: 3px; display: block; }
+.dc span { display: block; margin-top: 3px; line-height: 1.15; overflow-wrap: anywhere; }
+.dc .sd { position: absolute; top: 4px; left: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--brass-hi); box-shadow: 0 0 0 2px var(--steel-900); }
+.draft td.free .dc img { filter: grayscale(.8) brightness(.55); }
+.draft td.free .dc span { color: var(--ash); font-style: italic; }
+.draft .done { opacity: .35; }
+.draft tfoot .done { opacity: 1; }
+.dc small { display: block; font-style: normal; font-size: 11px; color: #6d7783; }
+.draft tfoot td { background: var(--steel-850); }
+.dg-done { display: flex; gap: 4px; align-items: center; color: var(--ash); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.rp-cols { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 26px; }
+.rp-row { display: grid; grid-template-columns: 160px 1fr 52px; gap: 10px; align-items: center; margin-bottom: 5px; }
+.rp-h { display: flex; gap: 8px; align-items: center; color: var(--text); text-decoration: none; min-width: 0; }
+.rp-h img, .rp-h .noimg, .pp-row img, .pp-row .noimg { width: 40px; height: 22px; border-radius: 2px; flex: none; }
+.rp-h span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rp-bar { height: 6px; background: var(--steel-700); border-radius: 3px; }
+.rp-bar i { display: block; height: 100%; background: var(--brass); border-radius: 3px; }
+.rp-wr { text-align: right; color: var(--ash); font-variant-numeric: tabular-nums; }
+.pp-row { display: flex; gap: 6px; align-items: center; margin-bottom: 5px; }
+.pp-row span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pp-row b { font-variant-numeric: tabular-nums; font-weight: 600; }
+.pp-row b.up { color: #9fd6c6; }
+.pp-row b.down { color: #d8707e; }
+@media (max-width: 900px) {
+  .rosh-form { grid-template-columns: 1fr 1fr; }
+  .rosh-form .btn { grid-column: 1 / -1; }
+  .rp-cols { grid-template-columns: 1fr; }
+  .rosh-cnt { margin-left: 0; width: 100%; }
+}

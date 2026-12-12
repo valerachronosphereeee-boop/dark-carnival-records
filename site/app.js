@@ -162,7 +162,7 @@
   function roshEncode(S) {
     const o = {};
     for (const [a, m] of Object.entries(S.ov || {})) { const d = [], n = []; for (const [h, v] of Object.entries(m)) (v === 1 ? d : n).push(+h); if (d.length || n.length) o[a] = [d, n]; }
-    const p = S.plan ? { sig: S.plan.sig, at: S.plan.at, g: S.plan.games.map((g) => [g.s.map((x) => x[0]), g.s.reduce((m, x, i) => m | (x[1] ? 1 << i : 0), 0), g.done ? 1 : 0, g.first ? 1 : 0]) } : null;
+    const p = S.plan ? { sig: S.plan.sig, at: S.plan.at, mv: S.plan.mv || 0, g: S.plan.games.map((g) => [g.s.map((x) => x[0]), g.s.reduce((m, x, i) => m | (x[1] ? 1 << i : 0), 0), g.done ? 1 : 0, g.first ? 1 : 0]) } : null;
     return JSON.stringify({ v: 2, i: S.ids, o, l: S.lk, c: S.sc, u: S.u, p, at: S.at, by: S.by });
   }
   function roshDecode(t) {
@@ -171,7 +171,7 @@
       if (!j || j.v !== 2) return null;
       const ov = {};
       for (const [a, [d, n]] of Object.entries(j.o || {})) { ov[a] = {}; for (const h of d) ov[a][h] = 1; for (const h of n) ov[a][h] = 0; }
-      const plan = j.p ? { sig: j.p.sig, at: j.p.at, games: j.p.g.map(([hs, mask, done, first]) => ({ s: hs.map((h, i) => [h, mask & (1 << i) ? 1 : 0]), done, first })) } : null;
+      const plan = j.p ? { sig: j.p.sig, at: j.p.at, mv: j.p.mv || 0, games: j.p.g.map(([hs, mask, done, first]) => ({ s: hs.map((h, i) => [h, mask & (1 << i) ? 1 : 0]), done, first })) } : null;
       return Object.assign(roshEmpty(), { ids: (j.i || []).concat([0, 0, 0, 0]).slice(0, 4), ov, lk: j.l || {}, sc: j.c || {}, u: j.u || 0, plan, at: j.at || 0, by: j.by || '' });
     } catch { return null; }
   }
@@ -301,7 +301,7 @@
   function roshRebuild(ctx) {
     const sig = roshNeeds(ctx);
     const r = DCDraft.build(ctx.M, ctx.players.map((p) => p.need), { locked: ctx.S.ids.map((a) => (a && ctx.S.lk[a]) || []) });
-    ctx.S.plan = { sig, at: Date.now(), games: r.games.map((g) => ({ s: g.slots.map((x) => [x.h, x.free ? 1 : 0]), done: 0, first: g.first ? 1 : 0 })) };
+    ctx.S.plan = { sig, at: Date.now(), mv: (ROSH_MODEL && ROSH_MODEL.from) || 0, games: r.games.map((g) => ({ s: g.slots.map((x) => [x.h, x.free ? 1 : 0]), done: 0, first: g.first ? 1 : 0 })) };
   }
 
   function roshShell(main, ctx) {
@@ -386,6 +386,7 @@
     const plan = S.plan;
     const games = plan ? plan.games : [];
     const stale = plan && plan.sig !== needSig;
+    const oldPatch = plan && ROSH_MODEL.patch && (plan.mv || 0) !== ROSH_MODEL.from;
     const left = games.filter((g) => !g.done).length;
     const gz = (g) => DCDraft.gameZ(M, g.s.map((x) => x[0]));
     const grade = (z) => { const dz = z - M.avgZ; return dz > 0.12 ? ['strong', 'Сильный состав'] : dz < -0.12 ? ['hard', 'Тяжёлый состав'] : ['mid', 'Ровный состав']; };
@@ -393,6 +394,7 @@
     const lockBad = (g) => g.first && g.s.some(([h], i) => lk(S.ids[i]).has(h));
     const draft = games.length ? `<section class="rosh-sec"><div class="rosh-dh"><h2>Драфт: ${games.length} ${plural(games.length, 'игра', 'игры', 'игр')}${left < games.length ? `, осталось ${left}` : ''}</h2>
         <button class="btn ghost" type="button" id="roshre">Перестроить драфт</button></div>
+      ${oldPatch ? '<p class="rosh-warn">Этот драфт собран до патча 11 декабря. Сила героев пересчитана по играм после патча — нажмите «Перестроить драфт».</p>' : ''}
       ${stale ? '<p class="rosh-warn">С момента построения изменился список пройденных или закрытых героев — нажмите «Перестроить драфт», чтобы учесть это.</p>' : ''}
       ${games.some(lockBad) ? '<p class="rosh-warn">В первой игре есть закрытый герой. Откройте его заранее или перестройте драфт.</p>' : ''}
       <p class="muted">Строка — игрок, столбец — игра. У каждого все герои разные, в каждой игре тоже, минимум два сильных героя (с точкой) прикрывают слабых. Нажмите на «Игра N» — откроется разбор: какой сувенир брать, что собирать и чем заменить. Нажмите на героя — можно поменять его на другого из своих.</p>
@@ -405,13 +407,25 @@
     const ord = heroes.slice().sort((a, b) => M.rank[M.idx.get(a)] - M.rank[M.idx.get(b)]);
     const pw = (h) => M.power[M.idx.get(h)];
     const pmax = Math.max(...ord.map(pw)), pmin = Math.min(...ord.map(pw));
-    const hrow = (h) => { const v = ROSH_MODEL.h[h]; return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a><div class="rp-bar"><i style="width:${Math.round(8 + 92 * (pw(h) - pmin) / (pmax - pmin || 1))}%"></i></div><span class="rp-wr" data-tip="Побед во всех забегах|${num(v[1])} забегов">${(v[2] / v[1] * 100).toFixed(1)}%</span></div>`; };
+    const cmp = ROSH_MODEL.cmp || null;
+    const hrow = (h) => {
+      const v = ROSH_MODEL.h[h], c = cmp && cmp[h];
+      const bar = `<div class="rp-bar"><i style="width:${Math.round(8 + 92 * (pw(h) - pmin) / (pmax - pmin || 1))}%"></i></div>`;
+      if (c && c[0] >= 150) {
+        const wr = (c[1] / c[0]) * 100, d = c[2] >= 150 ? wr - (c[3] / c[2]) * 100 : null;
+        const dz = d == null ? '' : `<b class="rp-d ${d <= -1.5 ? 'down' : d >= 1.5 ? 'up' : ''}" data-tip="Изменение после патча|до патча ${(c[3] / c[2] * 100).toFixed(1)}% побед, после — ${wr.toFixed(1)}%">${d > 0 ? '+' : ''}${d.toFixed(1)}</b>`;
+        return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a>${bar}<span class="rp-wr" data-tip="Побед после патча|${num(c[0])} забегов">${wr.toFixed(1)}%</span>${dz}</div>`;
+      }
+      return `<div class="rp-row"><a href="#/hero/${h}" class="rp-h">${icon(h)}<span>${esc(heroName(h))}</span></a>${bar}<span class="rp-wr" data-tip="Побед во всех забегах|${num(v[1])} забегов">${(v[2] / v[1] * 100).toFixed(1)}%</span></div>`;
+    };
+    const nerfed = cmp ? heroes.filter((h) => cmp[h] && cmp[h][0] >= 150 && cmp[h][2] >= 150).map((h) => [h, (cmp[h][1] / cmp[h][0] - cmp[h][3] / cmp[h][2]) * 100]).filter((x) => x[1] <= -2).sort((a, b) => a[1] - b[1]) : [];
     const pr = DCDraft.pairs(M);
     const pd = (v) => { const d = (DCDraft.sig(M.avgZ + v) - DCDraft.sig(M.avgZ)) * 100; return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
     const prow = (x) => `<div class="pp-row">${icon(x[0])}${icon(x[1])}<span>${esc(heroName(x[0]))} + ${esc(heroName(x[1]))}</span><b class="${x[2] > 0 ? 'up' : 'down'}">${pd(x[2])}</b></div>`;
     const mAt = ROSH_MODEL.at ? new Date(ROSH_MODEL.at * 1000).toLocaleString('ru-RU') : '';
     const power = `<section class="rosh-sec rosh-power"><h2>Сила героев и связки</h2>
-      <p class="muted">Посчитано по ${num(ROSH_MODEL.runs)} забегам всех игроков за последние дни (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}). Сила героя очищена от влияния напарников. Процент у связки — насколько пара поднимает шанс победы сверх силы самих героев.</p>
+      <p class="muted">${ROSH_MODEL.patch ? `Посчитано по ${num(ROSH_MODEL.post)} забегам всех игроков после патча 11 декабря${ROSH_MODEL.f ? ` и, с меньшим весом, по ${num(ROSH_MODEL.pre)} забегам до него — пока новых игр мало, старые помогают не ошибиться; с каждым пересчётом их вес падает` : ''} (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}). Процент — доля побед после патча, рядом — насколько она изменилась.` : `Посчитано по ${num(ROSH_MODEL.runs)} забегам всех игроков за последние дни (данные OpenDota${mAt ? ', обновлено ' + mAt : ''}).`} Сила героя очищена от влияния напарников. Процент у связки — насколько пара поднимает шанс победы сверх силы самих героев.</p>
+      ${nerfed.length ? `<p class="rosh-warn">Сильнее всего просели после патча: ${nerfed.slice(0, 8).map(([h, d]) => `${esc(heroName(h))} (${d.toFixed(1)}%)`).join(', ')}. Драфт уже учитывает это.</p>` : ''}
       <div class="rp-cols"><div><h3>Сильные</h3>${ord.slice(0, strongCut).map(hrow).join('')}</div><div><h3>Слабее среднего</h3>${ord.slice(strongCut).map(hrow).join('')}</div>
       <div><h3>Лучшие связки</h3>${pr.slice(0, 12).map(prow).join('')}<h3>Худшие связки</h3>${pr.slice(-8).reverse().map(prow).join('')}</div></div>
     </section>`;

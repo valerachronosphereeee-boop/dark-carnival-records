@@ -28,6 +28,10 @@ const DETAIL_DIR = path.join(ROOT, 'site', 'data', 'm');   // подробнос
 const DETAIL_KEYS = ['pl', 'ab', 'bp', 'af', 'rl'];
 // Бейби Рошан: «Король кукол» и новые герои вышли 9 декабря в 21:29 UTC (первый матч с Bex & Bogg — 9131154282)
 const UPDATE_TS = 1796853600, UPDATE_MATCH = 9131150000;
+// Патч 11 декабря, 21:25 UTC: Valve переделали сувениры, предметы и способности — модель драфта считаем по играм после него
+const PATCH_TS = 1797024352, PATCH_MATCH = 9136175000;
+const MODEL_V = 2;                // смена версии — модель пересчитывается сразу, не дожидаясь срока
+const MODEL_FULL = 300000;        // столько забегов после патча хватает, чтобы забыть старые игры
 const TEAM_OUT = path.join(ROOT, 'site', 'data', 'team.json');       // какие игроки отслеживаются и что про них известно
 const MODEL_OUT = path.join(ROOT, 'site', 'data', 'draft_model.json'); // сила героев и связок для драфта
 const BUILDS_OUT = path.join(ROOT, 'site', 'data', 'builds.json');   // сборки по героям для драфта
@@ -835,20 +839,47 @@ async function teamPass(cfg, store, deadline) {
 /** Модель для драфта: все составы с выхода обновления (за последние ~3 дня) → сила героев и связок. */
 async function modelPass(store) {
   const s = store.state;
-  if (Date.now() - (s.modelAt || 0) < MODEL_EVERY) return 0;
-  s.modelAt = Date.now();   // даже при неудаче не повторяем в каждом круге
+  const young = (s.modelPost || 0) < MODEL_FULL;
+  const every = young ? 2 * 3600_000 : MODEL_EVERY;   // пока новых игр мало — пересчитываем чаще
+  if (s.modelV === MODEL_V && Date.now() - (s.modelAt || 0) < every) return 0;
+  const retry = () => { s.modelAt = Date.now() - every + 20 * 60_000; return 0; };   // OpenDota не ответила — попробуем через 20 минут
+  s.modelAt = Date.now();
   const ex = (q) => getJSON(`${OPENDOTA}/explorer?sql=${encodeURIComponent(q)}`, null, 2);
-  const top = await ex(`select max(match_id) m from public_matches where match_id > ${UPDATE_MATCH} and game_mode = ${DC.EVENT_GAME_MODE}`);
-  const maxId = Number(top && top.rows && top.rows[0] && top.rows[0].m) || 0;
-  if (!maxId) { log('модель драфта: OpenDota не ответила'); return 0; }
-  const from = Math.max(UPDATE_MATCH, maxId - 7_000_000);   // ~3 дня матчей Dota
-  const j = await ex(`select t, count(*) n, sum(case when radiant_win then 1 else 0 end) w, avg(case when radiant_win then duration end)::int d from (select (select array_agg(x order by x) from unnest(radiant_team) x) t, radiant_win, duration from public_matches where match_id > ${from} and game_mode = ${DC.EVENT_GAME_MODE} and array_length(radiant_team, 1) = 4 and duration >= 300 and not (0 = any(radiant_team))) y group by t`);
-  const rows = ((j && j.rows) || []).map((r) => ({ t: r.t.map(Number), n: Number(r.n), w: Number(r.w), d: Number(r.d) || 0 }));
-  if (rows.length < 2000) { log('модель драфта: мало данных —', rows.length, 'составов'); return 0; }
+  const q = (lo, hi) => `select t, count(*) n, sum(case when radiant_win then 1 else 0 end) w, avg(case when radiant_win then duration end)::int d from (select (select array_agg(x order by x) from unnest(radiant_team) x) t, radiant_win, duration from public_matches where match_id > ${lo}${hi ? ` and match_id <= ${hi}` : ''} and game_mode = ${DC.EVENT_GAME_MODE} and array_length(radiant_team, 1) = 4 and duration >= 300 and not (0 = any(radiant_team))) y group by t`;
+  const rowsOf = (j) => ((j && j.rows) || []).map((r) => ({ t: r.t.map(Number), n: Number(r.n), w: Number(r.w), d: Number(r.d) || 0 }));
+  const sum = (rows) => rows.reduce((x, r) => x + r.n, 0);
+  const post = rowsOf(await ex(q(PATCH_MATCH)).catch(() => null));
+  const postRuns = sum(post);
+  if (!postRuns) { log('модель драфта: OpenDota не ответила'); return retry(); }
+  // пока после патча мало игр, добираем старые (с 9 декабря) с уменьшенным весом: чем больше новых, тем меньше вес старых
+  let pre = [], f = 0;
+  if (postRuns < MODEL_FULL) {
+    pre = rowsOf(await ex(q(UPDATE_MATCH, PATCH_MATCH)).catch(() => null));
+    const preRuns = sum(pre);
+    if (preRuns) f = (0.5 * (MODEL_FULL - postRuns)) / preRuns;
+  }
+  const key = (t) => t.join(',');
+  const all = new Map();
+  for (const r of post) all.set(key(r.t), { ...r });
+  for (const r of pre) {
+    if (!f) break;
+    const o = all.get(key(r.t));
+    if (o) { const wd = o.d * o.w + r.d * r.w * f; o.n += r.n * f; o.w += r.w * f; o.d = o.w ? Math.round(wd / o.w) : 0; }
+    else all.set(key(r.t), { t: r.t, n: r.n * f, w: r.w * f, d: r.d });
+  }
+  const rows = [...all.values()];
+  if (rows.length < 1500) { log('модель драфта: мало данных —', rows.length, 'составов'); return retry(); }
   const m = DRAFT.fit(rows);
-  if (Object.keys(m.h).length < 20) return 0;
-  writeJSON(MODEL_OUT, { ...m, at: Math.floor(Date.now() / 1000), from });
-  log(`модель драфта обновлена: ${m.runs.toLocaleString('ru-RU')} забегов, ${Object.keys(m.h).length} героев`);
+  if (Object.keys(m.h).length < 20) return retry();
+  // проходимость героя до и после патча — показать, кого задело
+  const raw = (rs) => { const o = {}; for (const r of rs) for (const h of r.t) { const x = o[h] || (o[h] = [0, 0]); x[0] += r.n; x[1] += r.w; } return o; };
+  const rp = raw(post), ro = raw(pre), cmp = {};
+  for (const h of Object.keys(m.h)) cmp[h] = [...(rp[h] || [0, 0]), ...(ro[h] || [0, 0])];
+  m.runs = Math.round(m.runs); m.wins = Math.round(m.wins);
+  for (const v of Object.values(m.h)) { v[1] = Math.round(v[1]); v[2] = Math.round(v[2]); }
+  writeJSON(MODEL_OUT, { ...m, at: Math.floor(Date.now() / 1000), from: PATCH_MATCH, patch: PATCH_TS, post: postRuns, pre: sum(pre), f: +f.toFixed(4), cmp });
+  s.modelV = MODEL_V; s.modelPost = postRuns;
+  log(`модель драфта обновлена: ${postRuns.toLocaleString('ru-RU')} забегов после патча, старых с весом ${f.toFixed(3)}, ${Object.keys(m.h).length} героев`);
   return 1;
 }
 
@@ -995,8 +1026,8 @@ function buildStats(matches) {
   const top = (map, n, total) => [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, c]) => [k, +(c / total).toFixed(3)]);
   const out = { at: Math.floor(Date.now() / 1000), h: {} };
   for (const [h, all] of Object.entries(by)) {
-    const post = all.filter((x) => x.m.t >= UPDATE_TS);
-    const pool = (post.length >= 20 ? post : all).sort((a, b) => a.m.d - b.m.d).slice(0, 80);
+    const post = all.filter((x) => x.m.t >= UPDATE_TS), fresh = all.filter((x) => x.m.t >= PATCH_TS);
+    const pool = (fresh.length >= 12 ? fresh : post.length >= 20 ? post : all).sort((a, b) => a.m.d - b.m.d).slice(0, 80);
     const n = pool.length;
     if (n < 3) continue;
     const durs = pool.map((x) => x.m.d).sort((a, b) => a - b);
